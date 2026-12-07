@@ -2074,13 +2074,7 @@ struct SkillPickerView: View {
                         }
                     },
                     onTabToggle: {
-                        if store.panelMode == .local, let detail = store.inspectedSkill {
-                Text((detail.filePath as NSString).abbreviatingWithTildeInPath)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(AppleUI.tertiaryLabel)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } else if store.panelMode == .local, let item = store.highlightedSkill {
+                        if store.panelMode == .local, let item = store.highlightedSkill {
                             store.toggleMultiSelect(item.id)
                         }
                     },
