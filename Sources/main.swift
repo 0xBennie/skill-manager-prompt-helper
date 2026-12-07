@@ -713,11 +713,11 @@ final class PromptOptimizerService {
             text = text.replacingOccurrences(of: wrong, with: fixed, options: .caseInsensitive)
         }
 
-        var expansions = Self.defaultOralExpansions
-        if let customExp = LocalConfigManager.shared.promptProfile.oral_expansions {
-            for pair in customExp where pair.count == 2 {
-                expansions.insert((pair[0], pair[1]), at: 0)
-            }
+        var expansions: [(String, String)] = []
+        if let customExp = LocalConfigManager.shared.promptProfile.oral_expansions, !customExp.isEmpty {
+            expansions = customExp.compactMap { $0.count == 2 ? ($0[0], $0[1]) : nil }
+        } else {
+            expansions = Self.defaultOralExpansions
         }
 
         let lower = text.lowercased()
