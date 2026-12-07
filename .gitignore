@@ -1,0 +1,11 @@
+dist/
+.DS_Store
+*.env
+.secrets/
+config.json
+prompt-profile.json
+mascot/
+*.mp4
+*.blend
+*.blend1
+receipts/

@@ -1,0 +1,10 @@
+{
+  "sync_repos": [
+    "~/your-skills-repo"
+  ],
+  "extra_skill_roots": [
+    "~/your-workspace/.agents/skills"
+  ],
+  "openai_env_file": "~/.config/skill-prompt-helper/openai.env",
+  "deep_polish_model": "gpt-4o-mini"
+}

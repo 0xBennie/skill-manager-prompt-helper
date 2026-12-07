@@ -1,0 +1,22 @@
+{
+  "voice_corrections": [
+    ["色宿", "配色/色值"],
+    ["节凑", "节奏"],
+    ["白膜", "Blender 白模"]
+  ],
+  "oral_expansions": [
+    ["太AI", "严禁发光状态圆点药丸、彩色文字外发光与廉价暗黑 HUD 模板，独立大字标题末尾无句号"],
+    ["硅谷风", "采用克制编辑感（Editorial Tech）：干净白底或极浅灰底、几何无衬线字体、大留白与极细分割线"]
+  ],
+  "scene_templates": {
+    "launch": {
+      "default_skills": ["apple-product-video"],
+      "constraints": [
+        "16:9 满屏真实产品录屏或前端画面，严禁虚构假 UI 或黑底缩窗 PPT 版式。",
+        "去 AI 味：零发光圆点药丸、零外发光阴影、独立标题无句号。",
+        "交付唯一终版 MP4 并核验首帧封面与音画同步。"
+      ]
+    }
+  },
+  "extra_system_prompt": "优先使用简洁中文结构化表达，输出可直接粘贴给 Codex / Claude Code / Antigravity 执行。"
+}
