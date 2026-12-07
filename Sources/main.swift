@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 import Carbon
 
 // MARK: - User External Config (~/.config/skill-prompt-helper/)
@@ -282,6 +283,8 @@ struct SkillItem: Identifiable, Hashable {
     let id: String
     let displayTitle: String
     let summary: String
+    let sections: [String]
+    let bodyExcerpt: String
     let category: SkillCategory
     let harnesses: [String]
     let filePath: String
@@ -307,23 +310,43 @@ final class SkillScanner {
         "swarm_monitor", "swarm_narrator", "swarm_pane", "hatch-pet"
     ]
 
-    static func makeFriendlyTitle(slug: String, summary: String) -> String {
+    static func makeFriendlyTitle(slug: String, h1: String, summary: String) -> String {
+        // 1. Prefer authentic `# Heading 1` inside SKILL.md (stripping parenthetical or pipe subtitles)
+        var cleanedH1 = h1.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedH1.isEmpty {
+            for sep in ["｜", " | ", "（", " ("] {
+                if let r = cleanedH1.range(of: sep) {
+                    let prefix = String(cleanedH1[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    if prefix.count >= 2 {
+                        cleanedH1 = prefix
+                        break
+                    }
+                }
+            }
+            cleanedH1 = cleanedH1.replacingOccurrences(of: "`", with: "")
+            if cleanedH1.count >= 2 && cleanedH1.count <= 24 {
+                return cleanedH1
+            }
+        }
+
+        // 2. Fallback: extract clean noun phrase from Chinese summary (avoiding conditional clauses like "用户点名...")
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasCJK = trimmed.unicodeScalars.prefix(12).contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
-        if hasCJK {
+        if hasCJK && !trimmed.hasPrefix("用户") && !trimmed.hasPrefix("当用户") && !trimmed.hasPrefix("在") {
             let delimiters = CharacterSet(charactersIn: "（(：:。，,；;—")
             if let range = trimmed.rangeOfCharacter(from: delimiters) {
                 let head = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-                if head.count >= 3 && head.count <= 16 { return head }
+                if head.count >= 3 && head.count <= 20 { return head }
             }
-            if trimmed.count <= 16 { return trimmed }
         }
+
+        // 3. Clean English Title Case
         return slug
             .replacingOccurrences(of: "_", with: "-")
             .split(separator: "-")
             .map { word in
                 let lower = word.lowercased()
-                if ["ai", "ui", "api", "cli", "sdk", "mcp", "seo", "ci", "lcp", "id", "3d"].contains(lower) {
+                if ["ai", "ui", "api", "cli", "sdk", "mcp", "seo", "ci", "lcp", "id", "3d", "im2", "aigc"].contains(lower) {
                     return lower.uppercased()
                 }
                 return word.prefix(1).uppercased() + word.dropFirst()
@@ -411,16 +434,18 @@ final class SkillScanner {
         var items: [SkillItem] = []
         for (_, entry) in bucket {
             if hiddenInternalSlugs.contains(entry.slug) { continue }
-            let (_, parsedDesc) = parseFrontmatter(at: entry.realPath, fallbackSlug: entry.slug)
-            let friendly = makeFriendlyTitle(slug: entry.slug, summary: parsedDesc)
+            let parsed = parseSkillMarkdown(at: entry.realPath, fallbackSlug: entry.slug)
+            let friendly = makeFriendlyTitle(slug: entry.slug, h1: parsed.h1, summary: parsed.desc)
             let category = classify(slug: entry.slug, realPath: entry.realPath)
             let orderedTags = ["Claude", "Codex", "AGY", "Cursor", "Shared", "Workspace"].filter { entry.tags.contains($0) }
-            let blob = "\(entry.slug) \(friendly) \(parsedDesc) \(category.rawValue) \(orderedTags.joined(separator: " "))".lowercased()
+            let blob = "\(entry.slug) \(friendly) \(parsed.desc) \(parsed.sections.joined(separator: " ")) \(category.rawValue) \(orderedTags.joined(separator: " "))".lowercased()
             items.append(
                 SkillItem(
                     id: entry.slug,
                     displayTitle: friendly,
-                    summary: parsedDesc,
+                    summary: parsed.desc,
+                    sections: parsed.sections,
+                    bodyExcerpt: parsed.bodyExcerpt,
                     category: category,
                     harnesses: orderedTags,
                     filePath: entry.realPath,
@@ -433,60 +458,101 @@ final class SkillScanner {
         return items.sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
     }
 
-    private static func parseFrontmatter(at path: String, fallbackSlug: String) -> (String, String) {
+    private struct ParsedMarkdown {
+        var name: String
+        var desc: String
+        var h1: String
+        var sections: [String]
+        var bodyExcerpt: String
+    }
+
+    private static func parseSkillMarkdown(at path: String, fallbackSlug: String) -> ParsedMarkdown {
         guard let handle = FileHandle(forReadingAtPath: path),
-              let data = try? handle.read(upToCount: 16384),
+              let data = try? handle.read(upToCount: 24576),
               !data.isEmpty else {
-            return (fallbackSlug, "")
+            return ParsedMarkdown(name: fallbackSlug, desc: "", h1: "", sections: [], bodyExcerpt: "")
         }
         try? handle.close()
         let text = String(decoding: data, as: UTF8.self)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("---") else {
-            return (fallbackSlug, trimmed.components(separatedBy: .newlines).first ?? "")
-        }
-        let lines = trimmed.components(separatedBy: .newlines)
-        var fmLines: [String] = []
-        for i in 1..<lines.count {
-            if lines[i].trimmingCharacters(in: .whitespaces) == "---" { break }
-            fmLines.append(lines[i])
-        }
+        let allLines = trimmed.components(separatedBy: .newlines)
+
         var name = fallbackSlug
         var desc = ""
-        var i = 0
-        while i < fmLines.count {
-            let line = fmLines[i]
-            if line.hasPrefix("name:") {
-                let cleaned = stripQuotes(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
-                if !cleaned.isEmpty { name = cleaned }
-                i += 1
-            } else if line.hasPrefix("description:") {
-                let raw = String(line.dropFirst(12)).trimmingCharacters(in: .whitespaces)
-                if raw == ">-" || raw == ">" || raw == "|" || raw == "|-" || raw.isEmpty {
-                    var blockParts: [String] = []
+        var bodyStartIdx = 0
+
+        if trimmed.hasPrefix("---") {
+            var fmLines: [String] = []
+            for i in 1..<allLines.count {
+                if allLines[i].trimmingCharacters(in: .whitespaces) == "---" {
+                    bodyStartIdx = i + 1
+                    break
+                }
+                fmLines.append(allLines[i])
+            }
+            var i = 0
+            while i < fmLines.count {
+                let line = fmLines[i]
+                if line.hasPrefix("name:") {
+                    let cleaned = stripQuotes(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+                    if !cleaned.isEmpty { name = cleaned }
                     i += 1
-                    while i < fmLines.count {
-                        let nextLine = fmLines[i]
-                        if nextLine.hasPrefix(" ") || nextLine.hasPrefix("\t") {
-                            let part = nextLine.trimmingCharacters(in: .whitespaces)
-                            if !part.isEmpty { blockParts.append(part) }
-                            i += 1
-                        } else if nextLine.trimmingCharacters(in: .whitespaces).isEmpty {
-                            i += 1
-                        } else {
-                            break
+                } else if line.hasPrefix("description:") {
+                    let raw = String(line.dropFirst(12)).trimmingCharacters(in: .whitespaces)
+                    if raw == ">-" || raw == ">" || raw == "|" || raw == "|-" || raw.isEmpty {
+                        var blockParts: [String] = []
+                        i += 1
+                        while i < fmLines.count {
+                            let nextLine = fmLines[i]
+                            if nextLine.hasPrefix(" ") || nextLine.hasPrefix("\t") {
+                                let part = nextLine.trimmingCharacters(in: .whitespaces)
+                                if !part.isEmpty { blockParts.append(part) }
+                                i += 1
+                            } else if nextLine.trimmingCharacters(in: .whitespaces).isEmpty {
+                                i += 1
+                            } else {
+                                break
+                            }
                         }
+                        desc = blockParts.joined(separator: " ")
+                    } else {
+                        desc = stripQuotes(raw)
+                        i += 1
                     }
-                    desc = blockParts.joined(separator: " ")
                 } else {
-                    desc = stripQuotes(raw)
                     i += 1
                 }
-            } else {
-                i += 1
+            }
+        } else {
+            desc = allLines.first ?? ""
+        }
+
+        var h1 = ""
+        var sections: [String] = []
+        var cleanBodyLines: [String] = []
+
+        if bodyStartIdx < allLines.count {
+            for rawLine in allLines[bodyStartIdx...] {
+                let t = rawLine.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("# ") && h1.isEmpty {
+                    h1 = String(t.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                    continue
+                }
+                if t.hasPrefix("## ") {
+                    let sec = String(t.dropFirst(3)).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "`", with: "")
+                    if !sec.isEmpty && sections.count < 6 {
+                        sections.append(sec)
+                    }
+                }
+                if !t.isEmpty && !t.hasPrefix("```") && !t.hasPrefix("<!--") {
+                    cleanBodyLines.append(rawLine)
+                }
+                if cleanBodyLines.count >= 42 { break }
             }
         }
-        return (name, desc)
+
+        let excerpt = cleanBodyLines.joined(separator: "\n")
+        return ParsedMarkdown(name: name, desc: desc, h1: h1, sections: sections, bodyExcerpt: excerpt)
     }
 
     private static func stripQuotes(_ s: String) -> String {
@@ -1264,6 +1330,8 @@ final class SkillStore: ObservableObject {
     }
     @Published var multiSelectedIDs: [String] = []
     @Published var selectedIndex: Int = 0
+    @Published var inspectedSkill: SkillItem? = nil
+    @Published var hoveredSkill: SkillItem? = nil
     @Published var toastMessage: String? = nil
     @Published var focusSearchTrigger: Int = 0
 
@@ -1334,8 +1402,17 @@ final class SkillStore: ObservableObject {
 
     func switchMode(_ mode: PanelMode) {
         panelMode = mode
+        inspectedSkill = nil
         selectedIndex = 0
         if mode == .online && onlineResults.isEmpty { runOnlineSearchNow() }
+    }
+
+    func jumpToOptimizer(with skill: SkillItem) {
+        inspectedSkill = nil
+        panelMode = .optimizer
+        if promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            promptRawInput = "用 \(skill.id) 帮我处理："
+        }
     }
 
     var optimizedPromptResult: (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) {
@@ -1915,11 +1992,26 @@ struct SkillPickerView: View {
                 Rectangle().fill(AppleUI.hairline).frame(height: 0.5)
 
                 if store.panelMode == .local {
-                    localSkillsList
+                    if let detailSkill = store.inspectedSkill {
+                        SkillFullDetailView(
+                            skill: detailSkill,
+                            isPinned: store.pinnedIDs.contains(detailSkill.id),
+                            format: store.triggerFormat,
+                            onBack: { store.inspectedSkill = nil },
+                            onCopy: { store.copySingle(detailSkill) },
+                            onTogglePin: { store.togglePin(detailSkill.id) },
+                            onUseInOptimizer: { store.jumpToOptimizer(with: detailSkill) },
+                            onOpenFile: { store.openSkillFile(detailSkill) }
+                        )
+                    } else {
+                        localSkillsList
+                            .clipped()
+                    }
                 } else if store.panelMode == .optimizer {
                     promptOptimizerBody
                 } else {
                     onlineGitHubList
+                        .clipped()
                 }
 
                 if !store.multiSelectedIDs.isEmpty && store.panelMode == .local {
@@ -1982,11 +2074,23 @@ struct SkillPickerView: View {
                         }
                     },
                     onTabToggle: {
-                        if store.panelMode == .local, let item = store.highlightedSkill {
+                        if store.panelMode == .local, let detail = store.inspectedSkill {
+                Text((detail.filePath as NSString).abbreviatingWithTildeInPath)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(AppleUI.tertiaryLabel)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else if store.panelMode == .local, let item = store.highlightedSkill {
                             store.toggleMultiSelect(item.id)
                         }
                     },
-                    onEscape: { store.onRequestClosePanel?() }
+                    onEscape: {
+                        if store.inspectedSkill != nil {
+                            store.inspectedSkill = nil
+                        } else {
+                            store.onRequestClosePanel?()
+                        }
+                    }
                 )
                 .frame(height: 22)
 
@@ -2130,13 +2234,23 @@ struct SkillPickerView: View {
                                 isHighlighted: idx == store.selectedIndex,
                                 isPinned: store.pinnedIDs.contains(skill.id),
                                 isMultiSelected: store.multiSelectedIDs.contains(skill.id),
-                                onHover: { store.selectedIndex = idx },
-                                onSelectSingle: {
+                                onHover: { inside in
+                                    if inside {
+                                        store.selectedIndex = idx
+                                        store.hoveredSkill = skill
+                                    } else if store.hoveredSkill?.id == skill.id {
+                                        store.hoveredSkill = nil
+                                    }
+                                },
+                                onInspectDetail: {
                                     if NSEvent.modifierFlags.contains(.command) {
                                         store.toggleMultiSelect(skill.id)
                                     } else {
-                                        store.copySingle(skill)
+                                        store.inspectedSkill = skill
                                     }
+                                },
+                                onQuickCopy: {
+                                    store.copySingle(skill)
                                 },
                                 onToggleMulti: { store.toggleMultiSelect(skill.id) },
                                 onTogglePin: { store.togglePin(skill.id) },
@@ -2383,7 +2497,13 @@ struct SkillPickerView: View {
 
     private var ultraSlimFooter: some View {
         HStack(spacing: 8) {
-            if store.panelMode == .local, let item = store.highlightedSkill {
+            if store.panelMode == .local, let detail = store.inspectedSkill {
+                Text((detail.filePath as NSString).abbreviatingWithTildeInPath)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(AppleUI.tertiaryLabel)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else if store.panelMode == .local, let item = store.highlightedSkill {
                 Text(item.summary).font(.system(size: 10.5)).foregroundColor(AppleUI.tertiaryLabel).lineLimit(1).truncationMode(.tail)
             } else if store.panelMode == .optimizer {
                 Text("支持 ~/.config/skill-prompt-helper/prompt-profile.json 自定义")
@@ -2447,41 +2567,67 @@ struct AppleSkillRow: View {
     let isHighlighted: Bool
     let isPinned: Bool
     let isMultiSelected: Bool
-    let onHover: () -> Void
-    let onSelectSingle: () -> Void
+    let onHover: (Bool) -> Void
+    let onInspectDetail: () -> Void
+    let onQuickCopy: () -> Void
     let onToggleMulti: () -> Void
     let onTogglePin: () -> Void
     let onCopyPath: () -> Void
     let onOpenFile: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onSelectSingle) {
-                HStack(spacing: 6) {
-                    if isMultiSelected {
-                        Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundColor(AppleUI.accentBlue)
-                    }
-                    Text(skill.displayTitle).font(.system(size: 12.5, weight: .medium)).foregroundColor(AppleUI.primaryLabel).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if !isHighlighted {
-                        Text(skill.id).font(.system(size: 10.5, design: .monospaced)).foregroundColor(AppleUI.tertiaryLabel)
-                            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 132, alignment: .trailing)
-                    }
+        HStack(spacing: 7) {
+            // Clicking row body opens crisp full Skill Detail Sheet (Double-click or "复制" pill copies immediately!)
+            HStack(spacing: 6) {
+                if isMultiSelected {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundColor(AppleUI.accentBlue)
                 }
-                .contentShape(Rectangle())
+                Text(skill.displayTitle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(AppleUI.primaryLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !isHighlighted {
+                    Text(skill.id)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(AppleUI.tertiaryLabel)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 128, alignment: .trailing)
+                }
             }
-            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { onQuickCopy() }
+            .onTapGesture(count: 1) { onInspectDetail() }
 
             if isHighlighted || isMultiSelected {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Button(action: onQuickCopy) {
+                        Text("复制")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(AppleUI.accentBlue))
+                    }
+                    .buttonStyle(.plain)
+                    .help("一键复制触发指令（也可按 Enter 或双击）")
+
                     Button(action: onToggleMulti) {
                         Image(systemName: isMultiSelected ? "minus.circle" : "plus.circle")
-                            .font(.system(size: 12.5)).foregroundColor(isMultiSelected ? AppleUI.accentBlue : AppleUI.secondaryLabel)
-                    }.buttonStyle(.plain)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(isMultiSelected ? AppleUI.accentBlue : AppleUI.secondaryLabel)
+                    }
+                    .buttonStyle(.plain)
+                    .help("加入组合多选")
+
                     Button(action: onTogglePin) {
                         Image(systemName: isPinned ? "star.fill" : "star")
-                            .font(.system(size: 11.5)).foregroundColor(isPinned ? AppleUI.accentGold : AppleUI.tertiaryLabel)
-                    }.buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(isPinned ? AppleUI.accentGold : AppleUI.tertiaryLabel)
+                    }
+                    .buttonStyle(.plain)
+                    .help("置顶常用")
                 }
             } else if isPinned {
                 Image(systemName: "star.fill").font(.system(size: 9.5)).foregroundColor(AppleUI.accentGold.opacity(0.85))
@@ -2490,14 +2636,249 @@ struct AppleSkillRow: View {
         .padding(.horizontal, 10)
         .frame(height: 34)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(isHighlighted ? AppleUI.rowHighlight : Color.clear))
-        .onHover { inside in if inside { onHover() } }
+        .onHover { inside in onHover(inside) }
         .contextMenu {
-            Button("复制触发指令") { onSelectSingle() }
+            Button("查看技能详情") { onInspectDetail() }
+            Button("复制触发指令") { onQuickCopy() }
             Button(isMultiSelected ? "移出组合多选" : "加入组合多选") { onToggleMulti() }
             Button(isPinned ? "取消常用置顶" : "设为常用置顶") { onTogglePin() }
             Divider()
             Button("复制 SKILL.md 路径") { onCopyPath() }
             Button("打开 SKILL.md") { onOpenFile() }
+        }
+    }
+}
+
+// MARK: - Full Clicked Skill Detail View (Inside Popover) & Side Hover Quick-Look Card
+
+struct SkillFullDetailView: View {
+    let skill: SkillItem
+    let isPinned: Bool
+    let format: TriggerFormat
+    let onBack: () -> Void
+    let onCopy: () -> Void
+    let onTogglePin: () -> Void
+    let onUseInOptimizer: () -> Void
+    let onOpenFile: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Top breadcrumb bar
+            HStack(spacing: 6) {
+                Button(action: onBack) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("返回列表")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundColor(AppleUI.accentBlue)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text(skill.harnesses.joined(separator: " · "))
+                    .font(.system(size: 10))
+                    .foregroundColor(AppleUI.tertiaryLabel)
+
+                Button(action: onTogglePin) {
+                    Image(systemName: isPinned ? "star.fill" : "star")
+                        .font(.system(size: 12))
+                        .foregroundColor(isPinned ? AppleUI.accentGold : AppleUI.tertiaryLabel)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Title & trigger slug
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(skill.displayTitle)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(AppleUI.primaryLabel)
+
+                        Text(format.format(skills: [skill.id]).trimmingCharacters(in: .whitespaces))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(AppleUI.accentBlue)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(AppleUI.accentBlue.opacity(0.09))
+                            )
+                    }
+
+                    // Full un-truncated description
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("触发时机与核心职责")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(AppleUI.tertiaryLabel)
+                        Text(skill.summary.isEmpty ? "暂无简介" : skill.summary)
+                            .font(.system(size: 12))
+                            .lineSpacing(2.5)
+                            .foregroundColor(AppleUI.primaryLabel)
+                            .textSelection(.enabled)
+                    }
+
+                    // Key Sections Outline
+                    if !skill.sections.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("内置流程与章节")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(AppleUI.tertiaryLabel)
+                            VStack(alignment: .leading, spacing: 3.5) {
+                                ForEach(skill.sections, id: \.self) { sec in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Circle()
+                                            .fill(AppleUI.accentBlue.opacity(0.55))
+                                            .frame(width: 4.5, height: 4.5)
+                                            .padding(.top, 5)
+                                        Text(sec)
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(AppleUI.secondaryLabel)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Raw SKILL.md Excerpt
+                    if !skill.bodyExcerpt.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("SKILL.md 正文速览")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(AppleUI.tertiaryLabel)
+                                Spacer()
+                                Button("在编辑器中打开 ↗") { onOpenFile() }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(AppleUI.accentBlue)
+                            }
+                            Text(skill.bodyExcerpt)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .lineSpacing(2)
+                                .foregroundColor(AppleUI.secondaryLabel)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(Color.black.opacity(0.035))
+                                )
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+            .clipped()
+
+            // Bottom Action Bar
+            HStack(spacing: 8) {
+                Button(action: onUseInOptimizer) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 10.5))
+                        Text("带入 Prompt 优化")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(AppleUI.primaryLabel)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.black.opacity(0.055))
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button(action: onCopy) {
+                    Text("复制 \(format.shortLabel)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(AppleUI.accentBlue)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct SideQuickLookCardView: View {
+    @ObservedObject var store: SkillStore
+
+    var body: some View {
+        if let skill = store.hoveredSkill ?? store.highlightedSkill {
+            ZStack {
+                VisualEffectBackdrop()
+                AppleUI.glassTint
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(skill.displayTitle)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(AppleUI.primaryLabel)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(skill.category.rawValue)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(AppleUI.accentBlue)
+                    }
+
+                    Text("/\(skill.id)  ·  \(skill.harnesses.joined(separator: " / "))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(AppleUI.tertiaryLabel)
+                        .lineLimit(1)
+
+                    Rectangle().fill(AppleUI.hairline).frame(height: 0.5)
+
+                    Text(skill.summary.isEmpty ? "暂无简介" : skill.summary)
+                        .font(.system(size: 11.5))
+                        .lineSpacing(2)
+                        .foregroundColor(AppleUI.primaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(6)
+
+                    if !skill.sections.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("核心章节")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(AppleUI.tertiaryLabel)
+                            ForEach(Array(skill.sections.prefix(4)), id: \.self) { sec in
+                                Text("· \(sec)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(AppleUI.secondaryLabel)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Text("单击该行看完整正文 · 双击或点「复制」直接使用")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(AppleUI.tertiaryLabel)
+                }
+                .padding(12)
+            }
+            .frame(width: 264, height: 256)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.black.opacity(0.10), lineWidth: 0.6)
+            )
         }
     }
 }
@@ -2591,17 +2972,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SkillStore()
     var statusItem: NSStatusItem!
     var pickerPanel: PickerFloatingPanel!
+    var quickLookPanel: PetFloatingPanel!
     var petPanel: PetFloatingPanel!
     let hotkeyManager = GlobalHotkeyManager()
     var globalClickMonitor: Any?
+    private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         setupStatusItem()
         setupPickerPanel()
+        setupQuickLookPanel()
         setupPetPanel()
         setupHotkeys()
         setupOutsideClickMonitor()
+        setupQuickLookBindings()
 
         store.onRequestClosePanel = { [weak self] in self?.hidePickerPanel() }
         store.onPetVisibilityChanged = { [weak self] visible in
@@ -2710,7 +3095,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         panel.contentView = NSHostingView(rootView: SkillPickerView(store: store))
+        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
+            self?.updateQuickLookVisibility()
+        }
         self.pickerPanel = panel
+    }
+
+    private func setupQuickLookPanel() {
+        let panel = PetFloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 264, height: 256),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.appearance = NSAppearance(named: .aqua)
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.contentView = NSHostingView(rootView: SideQuickLookCardView(store: store))
+        self.quickLookPanel = panel
+    }
+
+    private func setupQuickLookBindings() {
+        Publishers.CombineLatest4(
+            store.$hoveredSkill,
+            store.$inspectedSkill,
+            store.$panelMode,
+            store.$isPanelOpen
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _, _, _ in
+            self?.updateQuickLookVisibility()
+        }
+        .store(in: &cancellables)
+    }
+
+    private func updateQuickLookVisibility() {
+        guard store.isPanelOpen,
+              pickerPanel.isVisible,
+              store.panelMode == .local,
+              store.inspectedSkill == nil,
+              store.hoveredSkill != nil else {
+            quickLookPanel?.orderOut(nil)
+            return
+        }
+        let pf = pickerPanel.frame
+        let activeScreen = NSScreen.screens.first(where: { $0.frame.intersects(pf) }) ?? NSScreen.main
+        let vf = activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let qw: CGFloat = 264
+        let qh: CGFloat = 256
+
+        var qx = pf.minX - qw - 8
+        if qx < vf.minX + 8 {
+            qx = pf.maxX + 8
+        }
+        let qy = min(max(vf.minY + 12, pf.maxY - qh - 44), vf.maxY - qh - 12)
+        quickLookPanel.setFrameOrigin(NSPoint(x: qx, y: qy))
+        if !quickLookPanel.isVisible {
+            quickLookPanel.orderFrontRegardless()
+        }
     }
 
     private func setupPetPanel() {
@@ -2779,6 +3226,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func hidePickerPanel() {
         store.isPanelOpen = false
+        store.hoveredSkill = nil
+        quickLookPanel?.orderOut(nil)
         pickerPanel.orderOut(nil)
     }
 
@@ -2856,27 +3305,51 @@ if CommandLine.arguments.contains("--self-test") {
     exit(0)
 }
 
-if let idx = CommandLine.arguments.firstIndex(of: "--render-opt-preview"),
+if let idx = CommandLine.arguments.firstIndex(of: "--render-detail-preview"),
    idx + 1 < CommandLine.arguments.count {
     let outPath = CommandLine.arguments[idx + 1]
-    let filled = CommandLine.arguments.contains("--filled")
+    let clicked = CommandLine.arguments.contains("--clicked")
     MainActor.assumeIsolated {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         let store = SkillStore()
-        store.panelMode = .optimizer
-        store.autoAIPolishEnabled = false
-        if filled {
-            store.promptRawInput = "这个弹窗还是太丑太死板了，改成苹果极简磨砂风，其他功能别乱动"
+        let target = store.allSkills.first(where: { $0.id == "im2-clean-image" }) ?? store.allSkills.first
+        if clicked {
+            store.inspectedSkill = target
+        } else {
+            store.hoveredSkill = target
+            if let t = target, let i = store.filteredSkills.firstIndex(of: t) {
+                store.selectedIndex = i
+            }
         }
 
-        let root = SkillPickerView(store: store)
-            .shadow(color: Color.black.opacity(0.14), radius: 18, y: 8)
-            .padding(20)
-            .background(Color(red: 0.92, green: 0.93, blue: 0.95))
-            .environment(\.colorScheme, .light)
+        let root: AnyView
+        let size: NSSize
+        if clicked {
+            root = AnyView(
+                SkillPickerView(store: store)
+                    .shadow(color: Color.black.opacity(0.14), radius: 18, y: 8)
+                    .padding(20)
+                    .background(Color(red: 0.92, green: 0.93, blue: 0.95))
+                    .environment(\.colorScheme, .light)
+            )
+            size = NSSize(width: 400, height: 456)
+        } else {
+            root = AnyView(
+                HStack(alignment: .top, spacing: 10) {
+                    SideQuickLookCardView(store: store)
+                        .shadow(color: Color.black.opacity(0.12), radius: 14, y: 6)
+                        .padding(.top, 44)
+                    SkillPickerView(store: store)
+                        .shadow(color: Color.black.opacity(0.14), radius: 18, y: 8)
+                }
+                .padding(20)
+                .background(Color(red: 0.92, green: 0.93, blue: 0.95))
+                .environment(\.colorScheme, .light)
+            )
+            size = NSSize(width: 676, height: 456)
+        }
 
-        let size = NSSize(width: 400, height: 456)
         let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         win.appearance = NSAppearance(named: .aqua)
         let hosting = NSHostingView(rootView: root)
@@ -2889,7 +3362,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-opt-preview"),
             hosting.cacheDisplay(in: hosting.bounds, to: rep)
             if let png = rep.representation(using: .png, properties: [:]) {
                 try? png.write(to: URL(fileURLWithPath: outPath))
-                print("OPT_PREVIEW_RENDERED \(outPath)")
+                print("DETAIL_PREVIEW_RENDERED \(outPath)")
             }
         }
     }
