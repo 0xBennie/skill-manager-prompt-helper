@@ -2004,6 +2004,7 @@ final class InteractivePetHostView: NSView {
     private let pet: PetAnimatorController
     private let onTap: () -> Void
     private let onRightClick: (NSEvent) -> Void
+    var onDragged: (() -> Void)?
 
     private let shadowLayer = CAGradientLayer()
     private let spriteLayer = CALayer()
@@ -2311,6 +2312,7 @@ final class InteractivePetHostView: NSView {
             lastMouseX = cur.x
             lastMoveTime = now
             win.setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy))
+            onDragged?()
             tickFrame(now: now)
         }
     }
@@ -2320,6 +2322,7 @@ final class InteractivePetHostView: NSView {
             pet.dragTiltDegrees = 0
             pet.landStartTime = Date().timeIntervalSinceReferenceDate
             pet.isDragging = false
+            onDragged?()
             if let frame = window?.frame {
                 UserDefaults.standard.set(frame.origin.x, forKey: "sf_pill_x")
                 UserDefaults.standard.set(frame.origin.y, forKey: "sf_pill_y")
@@ -4039,6 +4042,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let hotkeyManager = GlobalHotkeyManager()
     var globalClickMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
+    private var isSyncingWindowMove: Bool = false
+    private var isDockedLeftOfPet: Bool = true
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -4063,6 +4068,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             frame.size = newScale.windowSize
             self.petPanel.setFrame(frame, display: true, animate: true)
             self.petHostView?.frame = NSRect(origin: .zero, size: newScale.windowSize)
+            if self.pickerPanel.isVisible {
+                self.syncPickerToPet(preserveDockSide: true)
+            }
         }
         store.onHotkeyChanged = { [weak self] preset in self?.hotkeyManager.register(preset: preset) }
 
@@ -4200,7 +4208,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting.layer?.masksToBounds = true
         panel.contentView = hosting
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
-            self?.updateQuickLookVisibility()
+            guard let self = self else { return }
+            self.updateQuickLookVisibility()
+            if !self.isSyncingWindowMove && !self.store.petAnimator.isDragging && self.store.showFloatingPet && self.petPanel.isVisible {
+                self.syncPetToPicker()
+            }
         }
         self.pickerPanel = panel
     }
@@ -4308,6 +4320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onTap: { [weak self] in self?.togglePickerPanel(anchorToPet: true) },
             onRightClick: { [weak self] event in self?.popContextMenu(fromStatusBar: false, event: event) }
         )
+        hostView.onDragged = { [weak self] in
+            guard let self = self, self.pickerPanel.isVisible else { return }
+            self.syncPickerToPet(preserveDockSide: true)
+        }
         hostView.autoresizingMask = [.width, .height]
         panel.contentView = hostView
         self.petHostView = hostView
@@ -4359,25 +4375,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func positionPickerPanel(anchorToPet: Bool) {
+        if anchorToPet && petPanel.isVisible {
+            syncPickerToPet(preserveDockSide: false)
+            return
+        }
         let mouseLoc = NSEvent.mouseLocation
         let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
         let vf = activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let pw = SkillPickerView.panelWidth
         let ph = SkillPickerView.panelHeight
-
-        var targetX: CGFloat
-        var targetY: CGFloat
-        if anchorToPet && petPanel.isVisible {
-            let pf = petPanel.frame
-            targetX = (pf.midX > vf.midX) ? (pf.minX - pw - 6) : (pf.maxX + 6)
-            targetY = pf.minY - 6
-        } else {
-            targetX = vf.midX - pw / 2
-            targetY = vf.minY + vf.height * 0.56 - ph / 2
-        }
-        targetX = min(max(vf.minX + 12, targetX), vf.maxX - pw - 12)
-        targetY = min(max(vf.minY + 12, targetY), vf.maxY - ph - 12)
+        let targetX = min(max(vf.minX + 12, vf.midX - pw / 2), vf.maxX - pw - 12)
+        let targetY = min(max(vf.minY + 12, vf.minY + vf.height * 0.56 - ph / 2), vf.maxY - ph - 12)
+        isSyncingWindowMove = true
         pickerPanel.setFrameOrigin(NSPoint(x: targetX, y: targetY))
+        isSyncingWindowMove = false
+        updateQuickLookVisibility()
+    }
+
+    /// Smoothly docks & moves `pickerPanel` (+ `quickLookPanel`) alongside `petPanel` with edge-aware side hysteresis
+    func syncPickerToPet(preserveDockSide: Bool) {
+        let pf = petPanel.frame
+        let petCenter = NSPoint(x: pf.midX, y: pf.midY)
+        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(petCenter, $0.frame, false) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(pf) })
+            ?? NSScreen.main
+        let vf = activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let pw = SkillPickerView.panelWidth
+        let ph = SkillPickerView.panelHeight
+        let gap: CGFloat = 6
+
+        let leftCandidate = pf.minX - pw - gap
+        let rightCandidate = pf.maxX + gap
+        let fitsLeft = (leftCandidate >= vf.minX + 10)
+        let fitsRight = (rightCandidate + pw <= vf.maxX - 10)
+
+        if !preserveDockSide {
+            if pf.midX > vf.midX {
+                isDockedLeftOfPet = fitsLeft || !fitsRight
+            } else {
+                isDockedLeftOfPet = !fitsRight && fitsLeft
+            }
+        } else {
+            // Hysteresis: keep current side during drag unless pushed off-screen while opposite side fits!
+            if isDockedLeftOfPet && !fitsLeft && fitsRight {
+                isDockedLeftOfPet = false
+            } else if !isDockedLeftOfPet && !fitsRight && fitsLeft {
+                isDockedLeftOfPet = true
+            }
+        }
+
+        var targetX = isDockedLeftOfPet ? leftCandidate : rightCandidate
+        var targetY = pf.minY - 6
+        targetX = min(max(vf.minX + 10, targetX), vf.maxX - pw - 10)
+        targetY = min(max(vf.minY + 10, targetY), vf.maxY - ph - 10)
+
+        isSyncingWindowMove = true
+        pickerPanel.setFrameOrigin(NSPoint(x: targetX, y: targetY))
+        isSyncingWindowMove = false
+        updateQuickLookVisibility()
+    }
+
+    /// Smoothly brings `petPanel` along when the user directly drags `pickerPanel` by its chrome
+    func syncPetToPicker() {
+        let pk = pickerPanel.frame
+        let pkCenter = NSPoint(x: pk.midX, y: pk.midY)
+        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(pkCenter, $0.frame, false) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(pk) })
+            ?? NSScreen.main
+        let vf = activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let petSize = petPanel.frame.size
+        let gap: CGFloat = 6
+
+        // If picker is docked left of pet, pet sits on picker's right (pk.maxX + gap); otherwise on picker's left
+        let petRightOfPicker = pk.maxX + gap
+        let petLeftOfPicker = pk.minX - petSize.width - gap
+        let fitsPetOnRight = (petRightOfPicker + petSize.width <= vf.maxX - 6)
+        let fitsPetOnLeft = (petLeftOfPicker >= vf.minX + 6)
+
+        if isDockedLeftOfPet && !fitsPetOnRight && fitsPetOnLeft {
+            isDockedLeftOfPet = false
+        } else if !isDockedLeftOfPet && !fitsPetOnLeft && fitsPetOnRight {
+            isDockedLeftOfPet = true
+        }
+
+        var petX = isDockedLeftOfPet ? petRightOfPicker : petLeftOfPicker
+        var petY = pk.minY + 6
+        petX = min(max(vf.minX + 6, petX), vf.maxX - petSize.width - 6)
+        petY = min(max(vf.minY + 6, petY), vf.maxY - petSize.height - 6)
+
+        isSyncingWindowMove = true
+        petPanel.setFrameOrigin(NSPoint(x: petX, y: petY))
+        isSyncingWindowMove = false
+        UserDefaults.standard.set(petX, forKey: "sf_pill_x")
+        UserDefaults.standard.set(petY, forKey: "sf_pill_y")
     }
 }
 
@@ -4524,6 +4614,51 @@ if CommandLine.arguments.contains("--self-test") {
                 exit(1)
             }
             print("PASTE_TEST_ALL_PASSED")
+        }
+    }
+    if CommandLine.arguments.contains("--test-follow") {
+        MainActor.assumeIsolated {
+            let savedX = UserDefaults.standard.object(forKey: "sf_pill_x")
+            let savedY = UserDefaults.standard.object(forKey: "sf_pill_y")
+            defer {
+                if let sx = savedX { UserDefaults.standard.set(sx, forKey: "sf_pill_x") }
+                else { UserDefaults.standard.removeObject(forKey: "sf_pill_x") }
+                if let sy = savedY { UserDefaults.standard.set(sy, forKey: "sf_pill_y") }
+                else { UserDefaults.standard.removeObject(forKey: "sf_pill_y") }
+            }
+
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let del = AppDelegate()
+            del.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+            // 1. Place pet at (900, 220), open picker anchored to pet
+            del.petPanel.setFrameOrigin(NSPoint(x: 900, y: 220))
+            del.showPickerPanel(anchorToPet: true)
+            let p0 = del.pickerPanel.frame.origin
+
+            // 2. Drag pet by (-180, +90) -> picker must follow 1:1!
+            del.petPanel.setFrameOrigin(NSPoint(x: 720, y: 310))
+            del.petHostView?.onDragged?()
+            let p1 = del.pickerPanel.frame.origin
+            let dxPet = p1.x - p0.x
+            let dyPet = p1.y - p0.y
+
+            // 3. Drag picker directly by (+80, -40) -> pet must follow 1:1!
+            let petBefore = del.petPanel.frame.origin
+            del.pickerPanel.setFrameOrigin(NSPoint(x: p1.x + 80, y: p1.y - 40))
+            NotificationCenter.default.post(name: NSWindow.didMoveNotification, object: del.pickerPanel)
+            let petAfter = del.petPanel.frame.origin
+            let dxPicker = petAfter.x - petBefore.x
+            let dyPicker = petAfter.y - petBefore.y
+
+            print("FOLLOW_TEST pet_drag_picker_delta=(\(dxPet), \(dyPet)) picker_drag_pet_delta=(\(dxPicker), \(dyPicker))")
+            guard abs(dxPet - (-180)) <= 2, abs(dyPet - 90) <= 2,
+                  abs(dxPicker - 80) <= 2, abs(dyPicker - (-40)) <= 2 else {
+                print("FOLLOW_TEST_FAILED")
+                exit(1)
+            }
+            print("FOLLOW_TEST_ALL_PASSED")
         }
     }
     exit(0)
