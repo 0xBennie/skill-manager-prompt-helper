@@ -1334,6 +1334,7 @@ final class SkillStore: ObservableObject {
     @Published var hoveredSkill: SkillItem? = nil
     @Published var toastMessage: String? = nil
     @Published var focusSearchTrigger: Int = 0
+    @Published var focusPromptTrigger: Int = 0
 
     // Online GitHub search & sync state
     @Published var onlineResults: [GitHubRepoResult] = []
@@ -1354,6 +1355,9 @@ final class SkillStore: ObservableObject {
         didSet {
             aiPolishedPrompt = nil
             scheduleAutoAIPolish()
+            if panelMode == .optimizer {
+                focusPromptTrigger += 1
+            }
         }
     }
     @Published var promptChips: Set<PromptModifierChip> = [] {
@@ -1405,6 +1409,11 @@ final class SkillStore: ObservableObject {
         inspectedSkill = nil
         selectedIndex = 0
         if mode == .online && onlineResults.isEmpty { runOnlineSearchNow() }
+        if mode == .optimizer {
+            focusPromptTrigger += 1
+        } else {
+            focusSearchTrigger += 1
+        }
     }
 
     func jumpToOptimizer(with skill: SkillItem) {
@@ -1413,6 +1422,28 @@ final class SkillStore: ObservableObject {
         if promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             promptRawInput = "用 \(skill.id) 帮我处理："
         }
+        focusPromptTrigger += 1
+    }
+
+    @discardableResult
+    func pasteClipboardIntoCurrentInput(replaceAll: Bool = false) -> Bool {
+        guard let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty else {
+            showToast("剪贴板暂无可粘贴的文本")
+            return false
+        }
+        if panelMode == .optimizer {
+            if replaceAll || promptRawInput.isEmpty {
+                promptRawInput = clip
+            } else {
+                let sep = promptRawInput.hasSuffix("\n") || promptRawInput.hasSuffix(" ") ? "" : " "
+                promptRawInput += sep + clip
+            }
+            focusPromptTrigger += 1
+        } else {
+            searchText = clip
+            focusSearchTrigger += 1
+        }
+        return true
     }
 
     var optimizedPromptResult: (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) {
@@ -1972,6 +2003,121 @@ struct SearchInputView: NSViewRepresentable {
     }
 }
 
+// MARK: - Native AppKit Multi-line Prompt Input (Reliable ⌘V / Right-Click Paste / IME in Non-Activating NSPanel)
+
+final class PlainPromptTextView: NSTextView {
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func paste(_ sender: Any?) {
+        pastePlainTextFromClipboard(sender)
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        pastePlainTextFromClipboard(sender)
+    }
+
+    private func pastePlainTextFromClipboard(_ sender: Any?) {
+        let before = self.string
+        super.pasteAsPlainText(sender)
+        if self.string == before,
+           let clip = NSPasteboard.general.string(forType: .string),
+           !clip.isEmpty {
+            let range = self.selectedRange()
+            if self.shouldChangeText(in: range, replacementString: clip) {
+                self.replaceCharacters(in: range, with: clip)
+                self.didChangeText()
+            }
+        }
+    }
+}
+
+struct PromptInputTextView: NSViewRepresentable {
+    @Binding var text: String
+    var focusTrigger: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+
+        let contentSize = scroll.contentSize
+        let textStorage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        textStorage.addLayoutManager(layoutManager)
+        let textContainer = NSTextContainer(containerSize: NSSize(width: contentSize.width, height: CGFloat.greatestFiniteMagnitude))
+        textContainer.widthTracksTextView = true
+        layoutManager.addTextContainer(textContainer)
+
+        let tv = PlainPromptTextView(frame: NSRect(origin: .zero, size: contentSize), textContainer: textContainer)
+        tv.minSize = NSSize(width: 0, height: contentSize.height)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.isEditable = true
+        tv.isSelectable = true
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.usesFontPanel = false
+        tv.usesRuler = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.drawsBackground = false
+        tv.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        tv.textColor = NSColor(calibratedRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
+        tv.insertionPointColor = NSColor(calibratedRed: 0.086, green: 0.255, blue: 0.478, alpha: 1.0)
+        tv.textContainerInset = NSSize(width: 5, height: 7)
+        tv.delegate = context.coordinator
+
+        scroll.documentView = tv
+        context.coordinator.textView = tv
+        return scroll
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = context.coordinator.textView else { return }
+        if tv.string != text && !tv.hasMarkedText() {
+            context.coordinator.isProgrammaticUpdate = true
+            tv.string = text
+            context.coordinator.isProgrammaticUpdate = false
+        }
+        if context.coordinator.lastFocusTrigger != focusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            DispatchQueue.main.async {
+                tv.window?.makeFirstResponder(tv)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: PromptInputTextView
+        weak var textView: PlainPromptTextView?
+        var lastFocusTrigger: Int = -1
+        var isProgrammaticUpdate: Bool = false
+
+        init(_ parent: PromptInputTextView) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard !isProgrammaticUpdate, let tv = notification.object as? NSTextView else { return }
+            if parent.text != tv.string {
+                parent.text = tv.string
+            }
+        }
+    }
+}
+
 // MARK: - Apple First-Principles Minimalist Popover (360 × 416)
 
 struct SkillPickerView: View {
@@ -2272,18 +2418,17 @@ struct SkillPickerView: View {
 
         return VStack(spacing: 8) {
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $store.promptRawInput)
-                    .font(.system(size: 12))
-                    .foregroundColor(AppleUI.primaryLabel)
-                    .scrollContentBackground(.hidden)
-                    .padding(6)
+                PromptInputTextView(
+                    text: $store.promptRawInput,
+                    focusTrigger: store.focusPromptTrigger
+                )
 
                 if store.promptRawInput.isEmpty {
-                    Text("直接用大白话讲你想让 AI 做什么（停顿 0.8s 自动调用 prompt-optimizer + 专项 Skill 重写）…")
+                    Text("直接用大白话讲或 ⌘V 粘贴内容（停顿 0.8s 自动调用 prompt-optimizer + 专项 Skill 重写）…")
                         .font(.system(size: 11.5))
                         .foregroundColor(AppleUI.tertiaryLabel)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 8)
                         .allowsHitTesting(false)
                 }
             }
@@ -2305,7 +2450,24 @@ struct SkillPickerView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer(minLength: 0)
+                Button {
+                    store.pasteClipboardIntoCurrentInput(replaceAll: false)
+                } label: {
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 9.5))
+                        Text("粘贴")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundColor(AppleUI.accentBlue)
+                }
+                .buttonStyle(.plain)
+                .help("粘贴剪贴板文本（也可直接按 ⌘V 或右键粘贴）")
+
                 if !isEmpty {
+                    Text("·")
+                        .font(.system(size: 10))
+                        .foregroundColor(AppleUI.tertiaryLabel)
                     Button("清空") { store.promptRawInput = "" }
                         .buttonStyle(.plain)
                         .font(.system(size: 10))
@@ -2924,8 +3086,94 @@ struct GitHubRepoRow: View {
 // MARK: - Panels & Hotkey
 
 final class PickerFloatingPanel: NSPanel {
+    var onUnfocusedPaste: (() -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    private func normalizedCommandKey(for event: NSEvent) -> String {
+        if let chars = event.charactersIgnoringModifiers?.lowercased(),
+           let scalar = chars.unicodeScalars.first,
+           scalar.isASCII {
+            return String(scalar)
+        }
+        // Fallback when non-Latin IME returns non-ASCII characters while Command is held
+        switch Int(event.keyCode) {
+        case kVK_ANSI_A: return "a"
+        case kVK_ANSI_C: return "c"
+        case kVK_ANSI_V: return "v"
+        case kVK_ANSI_X: return "x"
+        case kVK_ANSI_Z: return "z"
+        default: return ""
+        }
+    }
+
+    private func dispatchToFirstResponder(_ action: Selector, requireEditable: Bool = false) -> Bool {
+        var responder: NSResponder? = self.firstResponder
+        while let current = responder {
+            if current.responds(to: action) {
+                if requireEditable, let textResp = current as? NSText, !textResp.isEditable {
+                    responder = current.nextResponder
+                    continue
+                }
+                _ = current.perform(action, with: self)
+                return true
+            }
+            responder = current.nextResponder
+        }
+        return false
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown else { return super.performKeyEquivalent(with: event) }
+        // Ignore CapsLock / Function / NumericPad flags so ⌘V always works even with CapsLock ON
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let key = normalizedCommandKey(for: event)
+
+        if mods == [.command] {
+            switch key {
+            case "v":
+                if let tv = firstResponder as? NSTextView, tv.isEditable {
+                    tv.pasteAsPlainText(self)
+                    return true
+                }
+                if dispatchToFirstResponder(#selector(NSText.paste(_:)), requireEditable: true) {
+                    return true
+                }
+                if onUnfocusedPaste?() == true {
+                    return true
+                }
+            case "c":
+                if dispatchToFirstResponder(#selector(NSText.copy(_:))) { return true }
+            case "x":
+                if dispatchToFirstResponder(#selector(NSText.cut(_:)), requireEditable: true) { return true }
+            case "a":
+                if dispatchToFirstResponder(#selector(NSText.selectAll(_:))) { return true }
+            case "z":
+                if let undo = firstResponder?.undoManager, undo.canUndo {
+                    undo.undo()
+                    return true
+                }
+                if dispatchToFirstResponder(Selector(("undo:")), requireEditable: true) { return true }
+            default:
+                break
+            }
+        } else if mods == [.command, .shift] && key == "z" {
+            if let undo = firstResponder?.undoManager, undo.canRedo {
+                undo.redo()
+                return true
+            }
+            if dispatchToFirstResponder(Selector(("redo:")), requireEditable: true) { return true }
+        } else if (mods == [.command, .option, .shift] || mods == [.command, .shift]) && key == "v" {
+            if let tv = firstResponder as? NSTextView, tv.isEditable {
+                tv.pasteAsPlainText(self)
+                return true
+            }
+            if onUnfocusedPaste?() == true { return true }
+        }
+
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 final class PetFloatingPanel: NSPanel {
@@ -2974,6 +3222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        setupMainMenu()
         setupStatusItem()
         setupPickerPanel()
         setupQuickLookPanel()
@@ -3000,6 +3249,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.showPickerPanel(anchorToPet: true)
             }
         }
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "关闭面板", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "退出 SkillFloat", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(NSMenuItem(title: "撤销", action: Selector(("undo:")), keyEquivalent: "z"))
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(NSMenuItem(title: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        let pastePlainItem = NSMenuItem(title: "粘贴并匹配样式", action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "V")
+        pastePlainItem.keyEquivalentModifierMask = [.command, .option, .shift]
+        editMenu.addItem(pastePlainItem)
+        editMenu.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
     }
 
     private func setupStatusItem() {
@@ -3088,6 +3368,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.standardWindowButton(.closeButton)?.isHidden = true
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
+        panel.onUnfocusedPaste = { [weak self] in
+            self?.store.pasteClipboardIntoCurrentInput(replaceAll: false) ?? false
+        }
         panel.contentView = NSHostingView(rootView: SkillPickerView(store: store))
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
             self?.updateQuickLookVisibility()
@@ -3201,6 +3484,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupOutsideClickMonitor() {
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self, self.pickerPanel.isVisible, !self.store.isPanelPinned else { return }
+            let mouseLoc = NSEvent.mouseLocation
+            if NSMouseInRect(mouseLoc, self.pickerPanel.frame, false) || NSMouseInRect(mouseLoc, self.petPanel.frame, false) {
+                return
+            }
             self.hidePickerPanel()
         }
     }
@@ -3215,7 +3502,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.isPanelOpen = true
         store.hoverStartTime = Date().timeIntervalSinceReferenceDate
         pickerPanel.makeKeyAndOrderFront(nil)
-        store.focusSearchTrigger += 1
+        if store.panelMode == .optimizer {
+            store.focusPromptTrigger += 1
+        } else {
+            store.focusSearchTrigger += 1
+        }
     }
 
     func hidePickerPanel() {
@@ -3294,6 +3585,92 @@ if CommandLine.arguments.contains("--self-test") {
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 25)
+        }
+    }
+    if CommandLine.arguments.contains("--test-paste") {
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let store = SkillStore()
+            store.autoAIPolishEnabled = false
+            let panel = PickerFloatingPanel(
+                contentRect: NSRect(x: 0, y: 0, width: SkillPickerView.panelWidth, height: SkillPickerView.panelHeight),
+                styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.onUnfocusedPaste = { store.pasteClipboardIntoCurrentInput(replaceAll: false) }
+            panel.contentView = NSHostingView(rootView: SkillPickerView(store: store))
+            panel.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+
+            let pb = NSPasteboard.general
+            let savedClip = pb.string(forType: .string)
+
+            // 1. Test ⌘V in Prompt Optimizer while focused (including CapsLock ON + Chinese IME simulation)
+            store.switchMode(.optimizer)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+            pb.clearContents()
+            pb.setString("测试粘贴第一段口语Prompt内容", forType: .string)
+            let cmdVEvent1 = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .capsLock],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                characters: "Ｖ",
+                charactersIgnoringModifiers: "Ｖ",
+                isARepeat: false,
+                keyCode: UInt16(kVK_ANSI_V)
+            )!
+            let handled1 = panel.performKeyEquivalent(with: cmdVEvent1)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let result1 = store.promptRawInput
+
+            // 2. Test ⌘V when no text view is firstResponder (unfocused fallback)
+            panel.makeFirstResponder(nil)
+            pb.clearContents()
+            pb.setString("追加粘贴第二段", forType: .string)
+            let cmdVEvent2 = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                characters: "v",
+                charactersIgnoringModifiers: "v",
+                isARepeat: false,
+                keyCode: UInt16(kVK_ANSI_V)
+            )!
+            let handled2 = panel.performKeyEquivalent(with: cmdVEvent2)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let result2 = store.promptRawInput
+
+            // 3. Test ⌘V in Search bar (.local mode)
+            store.switchMode(.local)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+            pb.clearContents()
+            pb.setString("apple-product-image", forType: .string)
+            let handled3 = panel.performKeyEquivalent(with: cmdVEvent2)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let result3 = store.searchText
+
+            // Restore user's original clipboard!
+            pb.clearContents()
+            if let savedClip = savedClip {
+                pb.setString(savedClip, forType: .string)
+            }
+
+            print("PASTE_TEST handled1=\(handled1) input1=[\(result1)] handled2=\(handled2) input2=[\(result2)] handled3=\(handled3) search=[\(result3)]")
+            guard handled1, result1 == "测试粘贴第一段口语Prompt内容",
+                  handled2, result2.contains("追加粘贴第二段"),
+                  handled3, result3 == "apple-product-image" else {
+                print("PASTE_TEST_FAILED")
+                exit(1)
+            }
+            print("PASTE_TEST_ALL_PASSED")
         }
     }
     exit(0)
