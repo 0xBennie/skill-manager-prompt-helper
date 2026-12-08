@@ -1941,12 +1941,18 @@ enum AppleUI {
 }
 
 struct VisualEffectBackdrop: NSViewRepresentable {
+    var cornerRadius: CGFloat = 16
+
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
         v.material = .popover
         v.blendingMode = .behindWindow
         v.state = .active
         v.appearance = NSAppearance(named: .aqua)
+        v.wantsLayer = true
+        v.layer?.cornerRadius = cornerRadius
+        v.layer?.cornerCurve = .continuous
+        v.layer?.masksToBounds = true
         return v
     }
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
@@ -2509,8 +2515,9 @@ struct SkillPickerView: View {
 
     var body: some View {
         ZStack {
-            VisualEffectBackdrop()
-            AppleUI.glassTint
+            VisualEffectBackdrop(cornerRadius: 16)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AppleUI.glassTint)
 
             VStack(spacing: 0) {
                 spotlightSearchBar
@@ -2551,10 +2558,11 @@ struct SkillPickerView: View {
             }
         }
         .frame(width: Self.panelWidth, height: Self.panelHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color.clear)
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.black.opacity(0.11), lineWidth: 0.6)
+                .allowsHitTesting(false)
         )
         .overlay(alignment: .bottom) {
             if let toast = store.toastMessage {
@@ -2726,69 +2734,27 @@ struct SkillPickerView: View {
 
     private var localSkillsList: some View {
         let items = store.filteredSkills
-        return ScrollViewReader { proxy in
-            ScrollView {
-                if items.isEmpty {
-                    VStack(spacing: 10) {
-                        Text("本地未匹配「\(store.searchText)」")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(AppleUI.secondaryLabel)
-                        Button { store.switchMode(.online) } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "globe").font(.system(size: 11))
-                                Text("去 GitHub 联网搜相关 Skills").font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(AppleUI.accentBlue))
+        return Group {
+            if items.isEmpty {
+                VStack(spacing: 10) {
+                    Text("本地未匹配「\(store.searchText)」")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(AppleUI.secondaryLabel)
+                    Button { store.switchMode(.online) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "globe").font(.system(size: 11))
+                            Text("去 GitHub 联网搜相关 Skills").font(.system(size: 11.5, weight: .medium))
                         }
-                        .buttonStyle(.plain)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(AppleUI.accentBlue))
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 72)
-                } else {
-                    LazyVStack(spacing: 1) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, skill in
-                            AppleSkillRow(
-                                skill: skill,
-                                isHighlighted: idx == store.selectedIndex,
-                                isPinned: store.pinnedIDs.contains(skill.id),
-                                isMultiSelected: store.multiSelectedIDs.contains(skill.id),
-                                onHover: { inside in
-                                    if inside {
-                                        if store.selectedIndex != idx { store.selectedIndex = idx }
-                                        if store.hoveredSkill?.id != skill.id { store.hoveredSkill = skill }
-                                    } else if store.hoveredSkill?.id == skill.id {
-                                        store.hoveredSkill = nil
-                                    }
-                                },
-                                onInspectDetail: {
-                                    if NSEvent.modifierFlags.contains(.command) {
-                                        store.toggleMultiSelect(skill.id)
-                                    } else {
-                                        store.inspectedSkill = skill
-                                    }
-                                },
-                                onQuickCopy: {
-                                    store.copySingle(skill)
-                                },
-                                onToggleMulti: { store.toggleMultiSelect(skill.id) },
-                                onTogglePin: { store.togglePin(skill.id) },
-                                onCopyPath: { store.copySkillPath(skill) },
-                                onOpenFile: { store.openSkillFile(skill) }
-                            )
-                            .id(skill.id)
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
+                    .buttonStyle(.plain)
                 }
-            }
-            .onChange(of: store.keyboardScrollTrigger) { _, _ in
-                let idx = store.selectedIndex
-                guard idx >= 0 && idx < items.count else { return }
-                proxy.scrollTo(items[idx].id, anchor: nil)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                NativeSkillsTableRepresentable(store: store, items: items)
             }
         }
     }
@@ -2999,13 +2965,13 @@ struct SkillPickerView: View {
                 Text("输入关键词搜索 GitHub Skills 仓库").font(.system(size: 12)).foregroundColor(AppleUI.tertiaryLabel)
                     .frame(maxWidth: .infinity).padding(.vertical, 80)
             } else {
-                LazyVStack(spacing: 1) {
+                VStack(spacing: 1) {
                     ForEach(Array(store.onlineResults.enumerated()), id: \.element.id) { idx, repo in
                         GitHubRepoRow(
                             repo: repo,
                             isHighlighted: idx == store.selectedIndex,
                             isPulling: store.pullingRepoIDs.contains(repo.id),
-                            onHover: { store.selectedIndex = idx },
+                            onHover: { if store.selectedIndex != idx { store.selectedIndex = idx } },
                             onOpenWeb: { if let u = URL(string: repo.htmlURL) { NSWorkspace.shared.open(u) } },
                             onPull: { store.pullRepo(repo) }
                         )
@@ -3100,90 +3066,560 @@ struct SkillPickerView: View {
     }
 }
 
-struct AppleSkillRow: View {
-    let skill: SkillItem
-    let isHighlighted: Bool
-    let isPinned: Bool
-    let isMultiSelected: Bool
-    let onHover: (Bool) -> Void
-    let onInspectDetail: () -> Void
-    let onQuickCopy: () -> Void
-    let onToggleMulti: () -> Void
-    let onTogglePin: () -> Void
-    let onCopyPath: () -> Void
-    let onOpenFile: () -> Void
+// MARK: - 120Hz Native AppKit Skills TableView (Zero LazyVStack Hitch, Zero Scroll-Hover Thrashing)
 
-    var body: some View {
-        HStack(spacing: 7) {
-            // Clicking row body opens crisp full Skill Detail Sheet (Double-click or "复制" pill copies immediately!)
-            HStack(spacing: 6) {
-                if isMultiSelected {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundColor(AppleUI.accentBlue)
-                }
-                Text(skill.displayTitle)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(AppleUI.primaryLabel)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if !isHighlighted {
-                    Text(skill.id)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(AppleUI.tertiaryLabel)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 128, alignment: .trailing)
+final class FirstMouseButton: NSButton {
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class SkillRowCellView: NSTableCellView {
+    static let cellID = NSUserInterfaceItemIdentifier("SkillRowCellView")
+
+    static let primaryNS = NSColor(calibratedRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
+    static let secondaryNS = NSColor(calibratedRed: 0.431, green: 0.431, blue: 0.451, alpha: 1.0)
+    static let tertiaryNS = NSColor(calibratedRed: 0.525, green: 0.525, blue: 0.545, alpha: 1.0)
+    static let accentBlueNS = NSColor(calibratedRed: 0.086, green: 0.255, blue: 0.478, alpha: 1.0)
+    static let accentGoldNS = NSColor(calibratedRed: 0.788, green: 0.565, blue: 0.145, alpha: 1.0)
+    static let highlightFillCG = NSColor(white: 0.0, alpha: 0.055).cgColor
+
+    static let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    static let slugFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+    static let copyFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+
+    static let checkIcon: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        return NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+    static let plusIcon: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
+        return NSImage(systemSymbolName: "plus.circle", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+    static let minusIcon: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
+        return NSImage(systemSymbolName: "minus.circle", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+    static let starFillIcon: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+        return NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+    static let starOutlineIcon: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+        return NSImage(systemSymbolName: "star", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+    static let miniStarFillIcon: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .regular)
+        return NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+
+    static let copyPillAttrTitle: NSAttributedString = {
+        let p = NSMutableParagraphStyle()
+        p.alignment = .center
+        return NSAttributedString(
+            string: "复制",
+            attributes: [
+                .font: copyFont,
+                .foregroundColor: NSColor.white,
+                .paragraphStyle: p,
+                .baselineOffset: -0.5
+            ]
+        )
+    }()
+
+    private let bgLayer = CALayer()
+    private let checkView = NSImageView()
+    private let titleField = NSTextField(labelWithString: "")
+    private let slugField = NSTextField(labelWithString: "")
+    private let idleStarView = NSImageView()
+    private let copyPillBtn = FirstMouseButton()
+    private let multiBtn = FirstMouseButton()
+    private let starBtn = FirstMouseButton()
+
+    private(set) var isRowHighlighted: Bool = false
+    private var isRowPinned: Bool = false
+    private var isRowMultiSelected: Bool = false
+
+    var onQuickCopy: (() -> Void)?
+    var onToggleMulti: (() -> Void)?
+    var onTogglePin: (() -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        bgLayer.cornerRadius = 8
+        bgLayer.cornerCurve = .continuous
+        bgLayer.backgroundColor = NSColor.clear.cgColor
+        layer?.addSublayer(bgLayer)
+
+        checkView.image = Self.checkIcon
+        checkView.contentTintColor = Self.accentBlueNS
+        addSubview(checkView)
+
+        titleField.font = Self.titleFont
+        titleField.textColor = Self.primaryNS
+        titleField.lineBreakMode = .byTruncatingTail
+        titleField.maximumNumberOfLines = 1
+        titleField.cell?.truncatesLastVisibleLine = true
+        addSubview(titleField)
+
+        slugField.font = Self.slugFont
+        slugField.textColor = Self.tertiaryNS
+        slugField.alignment = .right
+        slugField.lineBreakMode = .byTruncatingMiddle
+        slugField.maximumNumberOfLines = 1
+        addSubview(slugField)
+
+        idleStarView.image = Self.miniStarFillIcon
+        idleStarView.contentTintColor = Self.accentGoldNS.withAlphaComponent(0.85)
+        addSubview(idleStarView)
+
+        copyPillBtn.isBordered = false
+        copyPillBtn.wantsLayer = true
+        copyPillBtn.layer?.backgroundColor = Self.accentBlueNS.cgColor
+        copyPillBtn.layer?.cornerRadius = 9.5
+        copyPillBtn.layer?.cornerCurve = .continuous
+        copyPillBtn.attributedTitle = Self.copyPillAttrTitle
+        copyPillBtn.target = self
+        copyPillBtn.action = #selector(handleCopyTap)
+        copyPillBtn.toolTip = "一键复制触发指令（也可按 Enter）"
+        addSubview(copyPillBtn)
+
+        multiBtn.isBordered = false
+        multiBtn.imagePosition = .imageOnly
+        multiBtn.target = self
+        multiBtn.action = #selector(handleMultiTap)
+        multiBtn.toolTip = "加入组合多选"
+        addSubview(multiBtn)
+
+        starBtn.isBordered = false
+        starBtn.imagePosition = .imageOnly
+        starBtn.target = self
+        starBtn.action = #selector(handleStarTap)
+        starBtn.toolTip = "置顶常用"
+        addSubview(starBtn)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func handleCopyTap() { onQuickCopy?() }
+    @objc private func handleMultiTap() { onToggleMulti?() }
+    @objc private func handleStarTap() { onTogglePin?() }
+
+    func configure(skill: SkillItem, highlighted: Bool, pinned: Bool, multiSelected: Bool) {
+        titleField.stringValue = skill.displayTitle
+        slugField.stringValue = skill.id
+        isRowPinned = pinned
+        isRowMultiSelected = multiSelected
+        isRowHighlighted = highlighted
+        applyVisualState()
+        needsLayout = true
+    }
+
+    func setHighlighted(_ highlighted: Bool) {
+        guard isRowHighlighted != highlighted else { return }
+        isRowHighlighted = highlighted
+        applyVisualState()
+        needsLayout = true
+    }
+
+    private func applyVisualState() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bgLayer.backgroundColor = isRowHighlighted ? Self.highlightFillCG : NSColor.clear.cgColor
+        CATransaction.commit()
+
+        checkView.isHidden = !isRowMultiSelected
+        let showActions = isRowHighlighted || isRowMultiSelected
+
+        copyPillBtn.isHidden = !showActions
+        multiBtn.isHidden = !showActions
+        starBtn.isHidden = !showActions
+
+        slugField.isHidden = showActions
+        idleStarView.isHidden = showActions || !isRowPinned
+
+        if showActions {
+            multiBtn.image = isRowMultiSelected ? Self.minusIcon : Self.plusIcon
+            multiBtn.contentTintColor = isRowMultiSelected ? Self.accentBlueNS : Self.secondaryNS
+            starBtn.image = isRowPinned ? Self.starFillIcon : Self.starOutlineIcon
+            starBtn.contentTintColor = isRowPinned ? Self.accentGoldNS : Self.tertiaryNS
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bgLayer.frame = NSRect(x: 6, y: 0, width: max(0, w - 12), height: h)
+        CATransaction.commit()
+
+        var leftX: CGFloat = 16
+        if isRowMultiSelected {
+            checkView.frame = NSRect(x: leftX, y: floor((h - 14) * 0.5), width: 14, height: 14)
+            leftX += 19
+        }
+
+        var rightEdge: CGFloat = w - 16
+        let showActions = isRowHighlighted || isRowMultiSelected
+
+        if showActions {
+            let starW: CGFloat = 18
+            rightEdge -= starW
+            starBtn.frame = NSRect(x: rightEdge, y: floor((h - 18) * 0.5), width: starW, height: 18)
+
+            rightEdge -= 4
+            let multiW: CGFloat = 18
+            rightEdge -= multiW
+            multiBtn.frame = NSRect(x: rightEdge, y: floor((h - 18) * 0.5), width: multiW, height: 18)
+
+            rightEdge -= 5
+            let pillW: CGFloat = 36
+            let pillH: CGFloat = 19
+            rightEdge -= pillW
+            copyPillBtn.frame = NSRect(x: rightEdge, y: floor((h - pillH) * 0.5), width: pillW, height: pillH)
+            rightEdge -= 8
+        } else {
+            if isRowPinned {
+                idleStarView.frame = NSRect(x: rightEdge - 12, y: floor((h - 12) * 0.5), width: 12, height: 12)
+                rightEdge -= 17
+            }
+            let slugW: CGFloat = min(126, max(60, w * 0.35))
+            let sh = slugField.intrinsicContentSize.height
+            slugField.frame = NSRect(x: rightEdge - slugW, y: floor((h - sh) * 0.5), width: slugW, height: sh)
+            rightEdge -= (slugW + 8)
+        }
+
+        let th = titleField.intrinsicContentSize.height
+        let titleW = max(40, rightEdge - leftX)
+        titleField.frame = NSRect(x: leftX, y: floor((h - th) * 0.5), width: titleW, height: th)
+    }
+}
+
+final class SmoothSkillTableView: NSTableView {
+    weak var coordinatorRef: NativeSkillsTableRepresentable.Coordinator?
+    private var trackingAreaRef: NSTrackingArea?
+    private(set) var isActivelyScrolling: Bool = false
+    private var scrollSettleWork: DispatchWorkItem?
+    private var lastHoverMouseScreenLoc: NSPoint = .zero
+    private var pressedRow: Int = -1
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // Lock out hover/QuickLook mutations throughout the entire scroll & momentum glide for 120Hz butter smoothness!
+        isActivelyScrolling = true
+        lastHoverMouseScreenLoc = NSEvent.mouseLocation
+        scrollSettleWork?.cancel()
+
+        super.scrollWheel(with: event)
+
+        let isEndPhase = (event.momentumPhase == .ended || event.momentumPhase == .cancelled) ||
+            (event.phase == .ended && event.momentumPhase.isEmpty)
+        let settleDelay: TimeInterval = isEndPhase ? 0.055 : 0.140
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.isActivelyScrolling = false
+            if let win = self.window {
+                let winPt = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+                let localPt = self.convert(winPt, from: nil)
+                if self.visibleRect.contains(localPt) {
+                    let r = self.row(at: localPt)
+                    if r >= 0 {
+                        self.coordinatorRef?.handleHoverRow(r, immediateStoreSync: true)
+                    }
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) { onQuickCopy() }
-            .onTapGesture(count: 1) { onInspectDetail() }
+        }
+        scrollSettleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
+    }
 
-            if isHighlighted || isMultiSelected {
-                HStack(spacing: 5) {
-                    Button(action: onQuickCopy) {
-                        Text("复制")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(Capsule().fill(AppleUI.accentBlue))
-                    }
-                    .buttonStyle(.plain)
-                    .help("一键复制触发指令（也可按 Enter 或双击）")
+    override func mouseMoved(with event: NSEvent) {
+        if isActivelyScrolling {
+            let curScreen = NSEvent.mouseLocation
+            // Ignore synthetic mouseMoved fired by scrolling rows under a stationary cursor!
+            if hypot(curScreen.x - lastHoverMouseScreenLoc.x, curScreen.y - lastHoverMouseScreenLoc.y) < 6.0 {
+                return
+            }
+            isActivelyScrolling = false
+            scrollSettleWork?.cancel()
+        }
+        lastHoverMouseScreenLoc = NSEvent.mouseLocation
+        let pt = convert(event.locationInWindow, from: nil)
+        let r = row(at: pt)
+        if r >= 0 {
+            coordinatorRef?.handleHoverRow(r, immediateStoreSync: false)
+        }
+    }
 
-                    Button(action: onToggleMulti) {
-                        Image(systemName: isMultiSelected ? "minus.circle" : "plus.circle")
-                            .font(.system(size: 12.5))
-                            .foregroundColor(isMultiSelected ? AppleUI.accentBlue : AppleUI.secondaryLabel)
-                    }
-                    .buttonStyle(.plain)
-                    .help("加入组合多选")
+    override func mouseExited(with event: NSEvent) {
+        coordinatorRef?.handleMouseExited()
+    }
 
-                    Button(action: onTogglePin) {
-                        Image(systemName: isPinned ? "star.fill" : "star")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(isPinned ? AppleUI.accentGold : AppleUI.tertiaryLabel)
-                    }
-                    .buttonStyle(.plain)
-                    .help("置顶常用")
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let hit = hitTest(superview?.convert(pt, from: self) ?? pt),
+           (hit is NSButton || hit.superview is NSButton) {
+            super.mouseDown(with: event)
+            return
+        }
+        pressedRow = row(at: pt)
+        if pressedRow >= 0 {
+            coordinatorRef?.handleHoverRow(pressedRow, immediateStoreSync: true)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard pressedRow >= 0 else {
+            super.mouseUp(with: event)
+            return
+        }
+        let targetRow = pressedRow
+        pressedRow = -1
+        let pt = convert(event.locationInWindow, from: nil)
+        guard row(at: pt) == targetRow else { return }
+        let cmdHeld = event.modifierFlags.contains(.command)
+        coordinatorRef?.handleRowBodyClick(row: targetRow, commandHeld: cmdHeld, clickCount: event.clickCount)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let pt = convert(event.locationInWindow, from: nil)
+        let r = row(at: pt)
+        guard r >= 0 else { return nil }
+        return coordinatorRef?.buildContextMenu(for: r)
+    }
+}
+
+struct NativeSkillsTableRepresentable: NSViewRepresentable {
+    let store: SkillStore
+    let items: [SkillItem]
+
+    func makeCoordinator() -> Coordinator { Coordinator(store: store) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.wantsLayer = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.contentView.wantsLayer = true
+        scroll.contentView.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+
+        let table = SmoothSkillTableView()
+        table.wantsLayer = true
+        table.style = .fullWidth
+        table.rowSizeStyle = .custom
+        table.usesAutomaticRowHeights = false
+        table.headerView = nil
+        table.backgroundColor = .clear
+        table.rowHeight = 34
+        table.intercellSpacing = NSSize(width: 0, height: 1)
+        table.selectionHighlightStyle = .none
+        table.focusRingType = .none
+        table.allowsEmptySelection = true
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("MainCol"))
+        col.resizingMask = .autoresizingMask
+        table.addTableColumn(col)
+
+        table.delegate = context.coordinator
+        table.dataSource = context.coordinator
+        table.coordinatorRef = context.coordinator
+
+        scroll.documentView = table
+        context.coordinator.tableView = table
+        context.coordinator.applyDataIfNeeded(items: items, store: store)
+        return scroll
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.applyDataIfNeeded(items: items, store: store)
+    }
+
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        let store: SkillStore
+        weak var tableView: SmoothSkillTableView?
+        private var items: [SkillItem] = []
+        private var currentHighlightedRow: Int = 0
+        private var lastPinnedSnapshot: Set<String> = []
+        private var lastMultiSnapshot: [String] = []
+        private var lastKeyboardScrollTrigger: Int = -1
+        private var hoverStoreSyncWork: DispatchWorkItem?
+
+        init(store: SkillStore) {
+            self.store = store
+        }
+
+        func applyDataIfNeeded(items newItems: [SkillItem], store: SkillStore) {
+            guard let tv = tableView else { return }
+
+            let itemsChanged = (newItems != self.items)
+            let pinsChanged = (store.pinnedIDs != lastPinnedSnapshot)
+            let multiChanged = (store.multiSelectedIDs != lastMultiSnapshot)
+
+            if itemsChanged || pinsChanged || multiChanged {
+                self.items = newItems
+                self.lastPinnedSnapshot = store.pinnedIDs
+                self.lastMultiSnapshot = store.multiSelectedIDs
+                self.currentHighlightedRow = min(max(0, store.selectedIndex), max(0, newItems.count - 1))
+                tv.reloadData()
+                if itemsChanged && !newItems.isEmpty {
+                    tv.scrollRowToVisible(0)
                 }
-            } else if isPinned {
-                Image(systemName: "star.fill").font(.system(size: 9.5)).foregroundColor(AppleUI.accentGold.opacity(0.85))
+            }
+
+            if lastKeyboardScrollTrigger != store.keyboardScrollTrigger {
+                lastKeyboardScrollTrigger = store.keyboardScrollTrigger
+                let target = min(max(0, store.selectedIndex), max(0, items.count - 1))
+                setHighlightedRowFast(target)
+                if target < items.count {
+                    tv.scrollRowToVisible(target)
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 34)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(isHighlighted ? AppleUI.rowHighlight : Color.clear))
-        .onHover { inside in onHover(inside) }
-        .contextMenu {
-            Button("查看技能详情") { onInspectDetail() }
-            Button("复制触发指令") { onQuickCopy() }
-            Button(isMultiSelected ? "移出组合多选" : "加入组合多选") { onToggleMulti() }
-            Button(isPinned ? "取消常用置顶" : "设为常用置顶") { onTogglePin() }
-            Divider()
-            Button("复制 SKILL.md 路径") { onCopyPath() }
-            Button("打开 SKILL.md") { onOpenFile() }
+
+        private func setHighlightedRowFast(_ newRow: Int) {
+            guard let tv = tableView, newRow != currentHighlightedRow else { return }
+            let oldRow = currentHighlightedRow
+            currentHighlightedRow = newRow
+            if oldRow >= 0 && oldRow < items.count,
+               let oldCell = tv.view(atColumn: 0, row: oldRow, makeIfNecessary: false) as? SkillRowCellView {
+                oldCell.setHighlighted(false)
+            }
+            if newRow >= 0 && newRow < items.count,
+               let newCell = tv.view(atColumn: 0, row: newRow, makeIfNecessary: false) as? SkillRowCellView {
+                newCell.setHighlighted(true)
+            }
         }
+
+        func handleHoverRow(_ row: Int, immediateStoreSync: Bool) {
+            guard row >= 0 && row < items.count else { return }
+            setHighlightedRowFast(row)
+
+            hoverStoreSyncWork?.cancel()
+            let skill = items[row]
+            if immediateStoreSync {
+                if store.selectedIndex != row { store.selectedIndex = row }
+                if store.hoveredSkill?.id != skill.id { store.hoveredSkill = skill }
+            } else {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    if self.store.selectedIndex != row { self.store.selectedIndex = row }
+                    if self.store.hoveredSkill?.id != skill.id { self.store.hoveredSkill = skill }
+                }
+                hoverStoreSyncWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.036, execute: work)
+            }
+        }
+
+        func handleMouseExited() {
+            hoverStoreSyncWork?.cancel()
+            if store.hoveredSkill != nil {
+                store.hoveredSkill = nil
+            }
+        }
+
+        func handleRowBodyClick(row: Int, commandHeld: Bool, clickCount: Int) {
+            guard row >= 0 && row < items.count else { return }
+            let skill = items[row]
+            if commandHeld {
+                store.toggleMultiSelect(skill.id)
+            } else if clickCount >= 2 {
+                store.copySingle(skill)
+            } else {
+                store.inspectedSkill = skill
+            }
+        }
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            items.count
+        }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            guard row >= 0 && row < items.count else { return nil }
+            let skill = items[row]
+            let cell: SkillRowCellView
+            if let reused = tableView.makeView(withIdentifier: SkillRowCellView.cellID, owner: nil) as? SkillRowCellView {
+                cell = reused
+            } else {
+                cell = SkillRowCellView(frame: NSRect(x: 0, y: 0, width: tableView.bounds.width, height: 34))
+                cell.identifier = SkillRowCellView.cellID
+            }
+
+            cell.configure(
+                skill: skill,
+                highlighted: row == currentHighlightedRow,
+                pinned: store.pinnedIDs.contains(skill.id),
+                multiSelected: store.multiSelectedIDs.contains(skill.id)
+            )
+            cell.onQuickCopy = { [weak self] in self?.store.copySingle(skill) }
+            cell.onToggleMulti = { [weak self] in self?.store.toggleMultiSelect(skill.id) }
+            cell.onTogglePin = { [weak self] in self?.store.togglePin(skill.id) }
+            return cell
+        }
+
+        // Context Menu
+        private var contextTargetSkill: SkillItem?
+
+        func buildContextMenu(for row: Int) -> NSMenu? {
+            guard row >= 0 && row < items.count else { return nil }
+            let skill = items[row]
+            contextTargetSkill = skill
+            handleHoverRow(row, immediateStoreSync: true)
+
+            let isMulti = store.multiSelectedIDs.contains(skill.id)
+            let isPin = store.pinnedIDs.contains(skill.id)
+
+            let menu = NSMenu()
+            menu.addItem(makeItem("查看技能详情", #selector(ctxInspect)))
+            menu.addItem(makeItem("复制触发指令", #selector(ctxCopy)))
+            menu.addItem(makeItem(isMulti ? "移出组合多选" : "加入组合多选", #selector(ctxMulti)))
+            menu.addItem(makeItem(isPin ? "取消常用置顶" : "设为常用置顶", #selector(ctxPin)))
+            menu.addItem(.separator())
+            menu.addItem(makeItem("复制 SKILL.md 路径", #selector(ctxCopyPath)))
+            menu.addItem(makeItem("打开 SKILL.md", #selector(ctxOpenFile)))
+            return menu
+        }
+
+        private func makeItem(_ title: String, _ action: Selector) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            return item
+        }
+
+        @objc private func ctxInspect() { if let s = contextTargetSkill { store.inspectedSkill = s } }
+        @objc private func ctxCopy() { if let s = contextTargetSkill { store.copySingle(s) } }
+        @objc private func ctxMulti() { if let s = contextTargetSkill { store.toggleMultiSelect(s.id) } }
+        @objc private func ctxPin() { if let s = contextTargetSkill { store.togglePin(s.id) } }
+        @objc private func ctxCopyPath() { if let s = contextTargetSkill { store.copySkillPath(s) } }
+        @objc private func ctxOpenFile() { if let s = contextTargetSkill { store.openSkillFile(s) } }
     }
 }
 
@@ -3359,8 +3795,9 @@ struct SideQuickLookCardView: View {
     var body: some View {
         if let skill = model.skill {
             ZStack {
-                VisualEffectBackdrop()
+                VisualEffectBackdrop(cornerRadius: 14)
                 AppleUI.glassTint
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline) {
@@ -3412,10 +3849,10 @@ struct SideQuickLookCardView: View {
                 .padding(12)
             }
             .frame(width: 264, height: 256)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(Color.black.opacity(0.10), lineWidth: 0.6)
+                    .allowsHitTesting(false)
             )
         }
     }
@@ -3756,7 +4193,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.onUnfocusedPaste = { [weak self] in
             self?.store.pasteClipboardIntoCurrentInput(replaceAll: false) ?? false
         }
-        panel.contentView = NSHostingView(rootView: SkillPickerView(store: store))
+        let hosting = NSHostingView(rootView: SkillPickerView(store: store))
+        hosting.wantsLayer = true
+        hosting.layer?.cornerRadius = 16
+        hosting.layer?.cornerCurve = .continuous
+        hosting.layer?.masksToBounds = true
+        panel.contentView = hosting
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
             self?.updateQuickLookVisibility()
         }
@@ -3778,7 +4220,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.hasShadow = true
         panel.ignoresMouseEvents = true
-        panel.contentView = NSHostingView(rootView: SideQuickLookCardView(model: store.quickLookModel))
+        let qlHosting = NSHostingView(rootView: SideQuickLookCardView(model: store.quickLookModel))
+        qlHosting.wantsLayer = true
+        qlHosting.layer?.cornerRadius = 14
+        qlHosting.layer?.cornerCurve = .continuous
+        qlHosting.layer?.masksToBounds = true
+        panel.contentView = qlHosting
         self.quickLookPanel = panel
     }
 
@@ -4001,7 +4448,12 @@ if CommandLine.arguments.contains("--self-test") {
                 defer: false
             )
             panel.onUnfocusedPaste = { store.pasteClipboardIntoCurrentInput(replaceAll: false) }
-            panel.contentView = NSHostingView(rootView: SkillPickerView(store: store))
+            let hosting = NSHostingView(rootView: SkillPickerView(store: store))
+        hosting.wantsLayer = true
+        hosting.layer?.cornerRadius = 16
+        hosting.layer?.cornerCurve = .continuous
+        hosting.layer?.masksToBounds = true
+        panel.contentView = hosting
             panel.contentView?.layoutSubtreeIfNeeded()
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
 
