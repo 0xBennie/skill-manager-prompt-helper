@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Combine
 import Carbon
+import QuartzCore
 
 // MARK: - User External Config (~/.config/skill-prompt-helper/)
 
@@ -466,7 +467,31 @@ final class SkillScanner {
         var bodyExcerpt: String
     }
 
+    private struct CachedMarkdownEntry {
+        var mtimeSec: Int
+        var mtimeNsec: Int
+        var fileSize: off_t
+        var parsed: ParsedMarkdown
+    }
+
+    private static let cacheLock = NSLock()
+    private static var markdownCache: [String: CachedMarkdownEntry] = [:]
+
     private static func parseSkillMarkdown(at path: String, fallbackSlug: String) -> ParsedMarkdown {
+        var st = stat()
+        let hasStat = (stat(path, &st) == 0)
+        if hasStat {
+            cacheLock.lock()
+            if let hit = markdownCache[path],
+               hit.mtimeSec == st.st_mtimespec.tv_sec,
+               hit.mtimeNsec == st.st_mtimespec.tv_nsec,
+               hit.fileSize == st.st_size {
+                cacheLock.unlock()
+                return hit.parsed
+            }
+            cacheLock.unlock()
+        }
+
         guard let handle = FileHandle(forReadingAtPath: path),
               let data = try? handle.read(upToCount: 24576),
               !data.isEmpty else {
@@ -552,7 +577,18 @@ final class SkillScanner {
         }
 
         let excerpt = cleanBodyLines.joined(separator: "\n")
-        return ParsedMarkdown(name: name, desc: desc, h1: h1, sections: sections, bodyExcerpt: excerpt)
+        let result = ParsedMarkdown(name: name, desc: desc, h1: h1, sections: sections, bodyExcerpt: excerpt)
+        if hasStat {
+            cacheLock.lock()
+            markdownCache[path] = CachedMarkdownEntry(
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                fileSize: st.st_size,
+                parsed: result
+            )
+            cacheLock.unlock()
+        }
+        return result
     }
 
     private static func stripQuotes(_ s: String) -> String {
@@ -910,9 +946,8 @@ final class PromptOptimizerService {
     }
 
     /// Dynamically matches the top 1–2 specialized local skills from the user's installed SKILL.md catalog!
-    func matchSpecializedSkills(for cleanedText: String, scene: PromptScene, allSkills: [SkillItem]) -> [SkillItem] {
+    func matchSpecializedSkills(for cleanedText: String, scene: PromptScene, byID: [String: SkillItem]) -> [SkillItem] {
         let lower = cleanedText.lowercased()
-        let byID = Dictionary(uniqueKeysWithValues: allSkills.map { ($0.id, $0) })
         var picked: [String] = []
 
         func pick(_ id: String) {
@@ -1026,7 +1061,8 @@ final class PromptOptimizerService {
         selectedScene: PromptScene,
         chips: Set<PromptModifierChip>,
         format: TriggerFormat,
-        allSkills: [SkillItem]
+        allSkills: [SkillItem],
+        skillsByID: [String: SkillItem]? = nil
     ) -> (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) {
         let (cleaned, expandedHints) = normalizeAndExpand(rawInput)
         let scene = (selectedScene == .auto) ? detectScene(for: cleaned) : selectedScene
@@ -1034,7 +1070,8 @@ final class PromptOptimizerService {
             return (scene, [], "")
         }
 
-        let matched = matchSpecializedSkills(for: cleaned, scene: scene, allSkills: allSkills)
+        let lookup = skillsByID ?? Dictionary(uniqueKeysWithValues: allSkills.map { ($0.id, $0) })
+        let matched = matchSpecializedSkills(for: cleaned, scene: scene, byID: lookup)
         let skillPrefix = matched.isEmpty ? "" : format.format(skills: matched.map(\.id)).trimmingCharacters(in: .whitespaces)
         let rewrittenLead = polishColloquialOpening(cleaned, scene: scene)
 
@@ -1212,37 +1249,84 @@ enum MascotPose: String {
 final class MascotSprites {
     static let shared = MascotSprites()
 
-    let idle: NSImage?
-    let laugh: NSImage?
-    let offer: NSImage?
+    let idleCG: CGImage?
+    let laughCG: CGImage?
+    let offerCG: CGImage?
     let menubarIcon: NSImage?
-    let loopFrames: [NSImage]
+    private let framesLock = NSLock()
+    private var _loopFrames: [CGImage] = []
+    var loopFrames: [CGImage] {
+        framesLock.lock()
+        defer { framesLock.unlock() }
+        return _loopFrames
+    }
+    var loopFrameCount: Int {
+        framesLock.lock()
+        defer { framesLock.unlock() }
+        return _loopFrames.count
+    }
 
     var hasCustomMascot: Bool {
-        idle != nil || !loopFrames.isEmpty
+        idleCG != nil || loopFrameCount > 0 || hasLoopFiles
+    }
+    private let hasLoopFiles: Bool
+
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    /// Decodes & pre-bakes directly into QuartzCore's native BGRA8888 premultipliedFirst sRGB format so CALayer never runs CMS color conversion on main thread
+    private static func decodeNativeCALayerCGImage(at url: URL, maxPixel: Int = 240) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let raw = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) ??
+                CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        let w = raw.width
+        let h = raw.height
+        guard w > 0, h > 0 else { return raw }
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: srgbSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return raw
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(raw, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? raw
     }
 
     private init() {
         let externalDir = LocalConfigManager.shared.mascotDir
-        func load(_ name: String) -> NSImage? {
+        func resolveURL(_ name: String) -> URL? {
             let extPath = "\(externalDir)/\(name).png"
-            if FileManager.default.fileExists(atPath: extPath),
-               let img = NSImage(contentsOfFile: extPath) {
-                return img
+            if FileManager.default.fileExists(atPath: extPath) {
+                return URL(fileURLWithPath: extPath)
             }
             if let resURL = Bundle.main.resourceURL?.appendingPathComponent("\(name).png"),
-               FileManager.default.fileExists(atPath: resURL.path),
-               let img = NSImage(contentsOf: resURL) {
-                return img
+               FileManager.default.fileExists(atPath: resURL.path) {
+                return resURL
             }
             return nil
         }
-        self.idle = load("pose_idle")
-        self.laugh = load("pose_laugh")
-        self.offer = load("pose_offer")
-        self.menubarIcon = load("menubar_color")
+        self.idleCG = resolveURL("pose_idle").flatMap { Self.decodeNativeCALayerCGImage(at: $0, maxPixel: 272) }
+        self.laughCG = resolveURL("pose_laugh").flatMap { Self.decodeNativeCALayerCGImage(at: $0, maxPixel: 272) }
+        self.offerCG = resolveURL("pose_offer").flatMap { Self.decodeNativeCALayerCGImage(at: $0, maxPixel: 272) }
+        self.menubarIcon = resolveURL("menubar_color").flatMap { NSImage(contentsOf: $0) }
 
-        var frames: [NSImage] = []
+        var loopURLs: [URL] = []
         let candidateDirs: [URL] = [
             URL(fileURLWithPath: "\(externalDir)/loop"),
             Bundle.main.resourceURL?.appendingPathComponent("loop")
@@ -1254,55 +1338,142 @@ final class MascotSprites {
                     .filter { $0.pathExtension.lowercased() == "png" && $0.lastPathComponent.hasPrefix("loop_") }
                     .sorted { $0.lastPathComponent < $1.lastPathComponent }
                 if !sorted.isEmpty {
-                    frames = sorted.compactMap { NSImage(contentsOf: $0) }
+                    loopURLs = sorted
                     break
                 }
             }
         }
-        self.loopFrames = frames
-    }
+        self.hasLoopFiles = !loopURLs.isEmpty
 
-    func image(for pose: MascotPose) -> NSImage? {
-        switch pose {
-        case .idle: return idle
-        case .laugh: return laugh ?? idle
-        case .offer: return offer ?? idle
+        if !loopURLs.isEmpty {
+            let decodeBlock = { [weak self] in
+                let count = loopURLs.count
+                let buffer = UnsafeMutablePointer<CGImage?>.allocate(capacity: count)
+                buffer.initialize(repeating: nil, count: count)
+                DispatchQueue.concurrentPerform(iterations: count) { idx in
+                    buffer[idx] = Self.decodeNativeCALayerCGImage(at: loopURLs[idx], maxPixel: 240)
+                }
+                var decoded: [CGImage] = []
+                decoded.reserveCapacity(count)
+                for i in 0..<count {
+                    if let cg = buffer[i] { decoded.append(cg) }
+                }
+                buffer.deinitialize(count: count)
+                buffer.deallocate()
+                guard let self = self else { return }
+                self.framesLock.lock()
+                self._loopFrames = decoded
+                self.framesLock.unlock()
+            }
+            if CommandLine.arguments.contains("--self-test") {
+                decodeBlock()
+            } else {
+                // Decode first frame synchronously for instant first paint, decode rest in parallel off main thread!
+                if let first = Self.decodeNativeCALayerCGImage(at: loopURLs[0], maxPixel: 240) {
+                    self._loopFrames = [first]
+                }
+                DispatchQueue.global(qos: .userInitiated).async(execute: decodeBlock)
+            }
         }
     }
 
-    func videoFrame(at time: TimeInterval, fps: Double = 20.0) -> NSImage? {
-        guard !loopFrames.isEmpty else { return idle }
-        let idx = Int(floor(time * fps)) % loopFrames.count
-        return loopFrames[max(0, idx)]
+    func cgImage(for pose: MascotPose) -> CGImage? {
+        switch pose {
+        case .idle: return idleCG
+        case .laugh: return laughCG ?? idleCG
+        case .offer: return offerCG ?? idleCG
+        }
+    }
+
+    func videoFrame(at time: TimeInterval, fps: Double = 18.0) -> CGImage? {
+        framesLock.lock()
+        let count = _loopFrames.count
+        guard count > 0 else {
+            framesLock.unlock()
+            return idleCG
+        }
+        let idx = Int(floor(time * fps)) % count
+        let img = _loopFrames[max(0, idx)]
+        framesLock.unlock()
+        return img
+    }
+}
+
+// MARK: - Dedicated Lightweight QuickLook & Pet State (Zero Cross-Panel SwiftUI Re-renders)
+
+final class QuickLookModel: ObservableObject {
+    @Published var skill: SkillItem? = nil
+}
+
+final class PetAnimatorController {
+    var isHovering: Bool = false { didSet { onStateChanged?() } }
+    var isDragging: Bool = false { didSet { onStateChanged?() } }
+    var isPanelOpen: Bool = false { didSet { onStateChanged?() } }
+    var dragTiltDegrees: Double = 0.0
+    var landStartTime: TimeInterval = -10
+    var celebrateStartTime: TimeInterval = -10
+    var speechText: String? = nil { didSet { onBubbleChanged?() } }
+    var multiSelectedCount: Int = 0 { didSet { onBubbleChanged?() } }
+
+    var onStateChanged: (() -> Void)?
+    var onBubbleChanged: (() -> Void)?
+
+    var activeBubbleText: String? {
+        if let s = speechText { return s }
+        if multiSelectedCount > 0 && !isPanelOpen { return "已选 \(multiSelectedCount) 项" }
+        if isHovering && !isPanelOpen && !isDragging && MascotSprites.shared.hasCustomMascot { return "Skills" }
+        return nil
     }
 }
 
 // MARK: - Store
 
 final class SkillStore: ObservableObject {
-    @Published var allSkills: [SkillItem] = []
+    @Published var allSkills: [SkillItem] = [] {
+        didSet {
+            skillsByID = Dictionary(uniqueKeysWithValues: allSkills.map { ($0.id, $0) })
+            rebuildFilteredSkills()
+            rebuildLocalPromptImmediately()
+        }
+    }
+    private(set) var skillsByID: [String: SkillItem] = [:]
+    @Published private(set) var filteredSkills: [SkillItem] = []
+    @Published private(set) var visibleSkillCount: Int = 0
+
     @Published var panelMode: PanelMode = .local
     @Published var searchText: String = "" {
         didSet {
             selectedIndex = 0
+            rebuildFilteredSkills()
             if panelMode == .online { scheduleOnlineSearch() }
         }
     }
-    @Published var selectedCategory: SkillCategory = .all { didSet { selectedIndex = 0 } }
+    @Published var selectedCategory: SkillCategory = .all {
+        didSet {
+            selectedIndex = 0
+            rebuildFilteredSkills()
+        }
+    }
     @Published var triggerFormat: TriggerFormat {
-        didSet { UserDefaults.standard.set(triggerFormat.rawValue, forKey: "sf_trigger_format") }
+        didSet {
+            UserDefaults.standard.set(triggerFormat.rawValue, forKey: "sf_trigger_format")
+            rebuildLocalPromptImmediately()
+        }
     }
     @Published var includeBuiltins: Bool {
         didSet {
             UserDefaults.standard.set(includeBuiltins, forKey: "sf_include_builtins")
             selectedIndex = 0
+            rebuildFilteredSkills()
         }
     }
     @Published var autoCloseOnCopy: Bool {
         didSet { UserDefaults.standard.set(autoCloseOnCopy, forKey: "sf_auto_close") }
     }
     @Published var isPanelPinned: Bool = false
-    @Published var isPanelOpen: Bool = false
+    @Published var isPanelOpen: Bool = false {
+        didSet { petAnimator.isPanelOpen = isPanelOpen }
+    }
     @Published var showFloatingPet: Bool {
         didSet {
             UserDefaults.standard.set(showFloatingPet, forKey: "sf_show_pill")
@@ -1323,13 +1494,22 @@ final class SkillStore: ObservableObject {
     }
 
     @Published var pinnedIDs: Set<String> {
-        didSet { UserDefaults.standard.set(Array(pinnedIDs), forKey: "sf_pinned_ids") }
+        didSet {
+            UserDefaults.standard.set(Array(pinnedIDs), forKey: "sf_pinned_ids")
+            rebuildFilteredSkills()
+        }
     }
     @Published var recentIDs: [String] {
-        didSet { UserDefaults.standard.set(recentIDs, forKey: "sf_recent_ids") }
+        didSet {
+            UserDefaults.standard.set(recentIDs, forKey: "sf_recent_ids")
+            if selectedCategory == .favorites { rebuildFilteredSkills() }
+        }
     }
-    @Published var multiSelectedIDs: [String] = []
+    @Published var multiSelectedIDs: [String] = [] {
+        didSet { petAnimator.multiSelectedCount = multiSelectedIDs.count }
+    }
     @Published var selectedIndex: Int = 0
+    @Published var keyboardScrollTrigger: Int = 0
     @Published var inspectedSkill: SkillItem? = nil
     @Published var hoveredSkill: SkillItem? = nil
     @Published var toastMessage: String? = nil
@@ -1344,16 +1524,18 @@ final class SkillStore: ObservableObject {
     @Published var pullingRepoIDs: Set<Int> = []
     private var onlineDebounceWork: DispatchWorkItem?
 
-    // Prompt Optimizer state
+    // Prompt Optimizer state (cached local draft + async LLM polish)
     @Published var promptRawInput: String = "" {
         didSet {
             aiPolishedPrompt = nil
+            scheduleLocalDraftRebuild()
             scheduleAutoAIPolish()
         }
     }
     @Published var promptScene: PromptScene = .auto {
         didSet {
             aiPolishedPrompt = nil
+            rebuildLocalPromptImmediately()
             scheduleAutoAIPolish()
             if panelMode == .optimizer {
                 focusPromptTrigger += 1
@@ -1363,22 +1545,21 @@ final class SkillStore: ObservableObject {
     @Published var promptChips: Set<PromptModifierChip> = [] {
         didSet {
             aiPolishedPrompt = nil
+            rebuildLocalPromptImmediately()
             scheduleAutoAIPolish()
         }
     }
+    @Published private(set) var cachedLocalDraft: (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) = (.daily, [], "")
     @Published var autoAIPolishEnabled: Bool = true
     @Published var aiPolishedPrompt: String? = nil
     @Published var isPolishingPrompt: Bool = false
+    private var localDraftDebounceWork: DispatchWorkItem?
     private var polishDebounceWork: DispatchWorkItem?
+    private var isReloadingInBackground: Bool = false
 
-    // Mascot interactive physics
-    @Published var isPetHovering: Bool = false
-    @Published var isPetDragging: Bool = false
-    @Published var dragTiltDegrees: Double = 0.0
-    @Published var hoverStartTime: TimeInterval = 0
-    @Published var landStartTime: TimeInterval = -10
-    @Published var celebrateStartTime: TimeInterval = -10
-    @Published var petSpeechText: String? = nil
+    // Decoupled hardware-accelerated mascot controller (never triggers SwiftUI SkillPickerView re-renders!)
+    let petAnimator = PetAnimatorController()
+    let quickLookModel = QuickLookModel()
 
     var onRequestClosePanel: (() -> Void)?
     var onPetVisibilityChanged: ((Bool) -> Void)?
@@ -1397,11 +1578,27 @@ final class SkillStore: ObservableObject {
         self.hotkeyPreset = HotkeyPreset(rawValue: savedHotkey) ?? .optSpace
         self.pinnedIDs = Set(UserDefaults.standard.stringArray(forKey: "sf_pinned_ids") ?? [])
         self.recentIDs = UserDefaults.standard.stringArray(forKey: "sf_recent_ids") ?? []
-        reloadSkills()
+        reloadSkillsSync()
     }
 
-    func reloadSkills() {
-        allSkills = SkillScanner.scanAll()
+    func reloadSkillsSync() {
+        let scanned = SkillScanner.scanAll()
+        self.allSkills = scanned
+    }
+
+    func reloadSkillsAsync() {
+        guard !isReloadingInBackground else { return }
+        isReloadingInBackground = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let scanned = SkillScanner.scanAll()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isReloadingInBackground = false
+                if scanned != self.allSkills {
+                    self.allSkills = scanned
+                }
+            }
+        }
     }
 
     func switchMode(_ mode: PanelMode) {
@@ -1446,18 +1643,36 @@ final class SkillStore: ObservableObject {
         return true
     }
 
-    var optimizedPromptResult: (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) {
-        let local = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+    private func scheduleLocalDraftRebuild() {
+        localDraftDebounceWork?.cancel()
+        if promptRawInput.isEmpty {
+            rebuildLocalPromptImmediately()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.rebuildLocalPromptImmediately()
+        }
+        localDraftDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
+    }
+
+    func rebuildLocalPromptImmediately() {
+        localDraftDebounceWork?.cancel()
+        cachedLocalDraft = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
             rawInput: promptRawInput,
             selectedScene: promptScene,
             chips: promptChips,
             format: triggerFormat,
-            allSkills: allSkills
+            allSkills: allSkills,
+            skillsByID: skillsByID
         )
+    }
+
+    var optimizedPromptResult: (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) {
         if let polished = aiPolishedPrompt, !polished.isEmpty {
-            return (local.resolvedScene, local.matchedSkills, polished)
+            return (cachedLocalDraft.resolvedScene, cachedLocalDraft.matchedSkills, polished)
         }
-        return local
+        return cachedLocalDraft
     }
 
     func togglePromptChip(_ chip: PromptModifierChip) {
@@ -1478,13 +1693,8 @@ final class SkillStore: ObservableObject {
     func runDeepPolish(silent: Bool = false) {
         let raw = promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, !isPolishingPrompt else { return }
-        let local = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
-            rawInput: raw,
-            selectedScene: promptScene,
-            chips: promptChips,
-            format: triggerFormat,
-            allSkills: allSkills
-        )
+        rebuildLocalPromptImmediately()
+        let local = cachedLocalDraft
         let prefix = local.matchedSkills.isEmpty ? "" : triggerFormat.format(skills: local.matchedSkills.map(\.id)).trimmingCharacters(in: .whitespaces)
         let snapshotInput = raw
         let snapshotScene = promptScene
@@ -1514,6 +1724,7 @@ final class SkillStore: ObservableObject {
     }
 
     func copyOptimizedPrompt() {
+        rebuildLocalPromptImmediately()
         let out = optimizedPromptResult.prompt
         guard !promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast("请先输入你的口语想法")
@@ -1552,7 +1763,7 @@ final class SkillStore: ObservableObject {
         GitHubService.shared.syncLocalGitRepos { [weak self] msg in
             guard let self = self else { return }
             self.isSyncingGitHub = false
-            self.reloadSkills()
+            self.reloadSkillsAsync()
             self.showToast(msg)
             self.triggerCelebration(speech: "同步完成")
         }
@@ -1567,7 +1778,7 @@ final class SkillStore: ObservableObject {
             self.pullingRepoIDs.remove(repo.id)
             switch result {
             case .success(let linked):
-                self.reloadSkills()
+                self.reloadSkillsAsync()
                 self.showToast(linked > 0 ? "已拉取并接入 \(linked) 个 Skill" : "仓库已克隆到 ~/.agents/skills/_github")
                 self.triggerCelebration(speech: "拉取成功")
             case .failure(let err):
@@ -1576,12 +1787,10 @@ final class SkillStore: ObservableObject {
         }
     }
 
-    var visibleBaseSkills: [SkillItem] {
-        includeBuiltins ? allSkills : allSkills.filter { !$0.isSystemBuiltin }
-    }
-
-    var filteredSkills: [SkillItem] {
-        var list = visibleBaseSkills
+    private func rebuildFilteredSkills() {
+        let base = includeBuiltins ? allSkills : allSkills.filter { !$0.isSystemBuiltin }
+        visibleSkillCount = base.count
+        var list = base
         switch selectedCategory {
         case .all: break
         case .favorites:
@@ -1604,7 +1813,8 @@ final class SkillStore: ObservableObject {
                 if aPin != bPin { return aPin }
                 return a.id < b.id
             }
-            return list
+            filteredSkills = list
+            return
         }
 
         list.sort { a, b in
@@ -1616,7 +1826,7 @@ final class SkillStore: ObservableObject {
             if selectedCategory == .favorites && aRec != bRec { return aRec < bRec }
             return a.id.localizedCaseInsensitiveCompare(b.id) == .orderedAscending
         }
-        return list
+        filteredSkills = list
     }
 
     var highlightedSkill: SkillItem? {
@@ -1636,12 +1846,13 @@ final class SkillStore: ObservableObject {
     func clearMultiSelect() { multiSelectedIDs.removeAll() }
 
     func triggerCelebration(speech: String) {
-        celebrateStartTime = Date().timeIntervalSinceReferenceDate
-        petSpeechText = speech
-        let stamp = celebrateStartTime
+        let now = Date().timeIntervalSinceReferenceDate
+        petAnimator.celebrateStartTime = now
+        petAnimator.speechText = speech
+        petAnimator.onStateChanged?()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) { [weak self] in
-            guard let self = self, self.celebrateStartTime == stamp else { return }
-            self.petSpeechText = nil
+            guard let self = self, self.petAnimator.celebrateStartTime == now else { return }
+            self.petAnimator.speechText = nil
         }
     }
 
@@ -1678,7 +1889,11 @@ final class SkillStore: ObservableObject {
     func moveSelection(delta: Int) {
         let count = panelMode == .local ? filteredSkills.count : onlineResults.count
         guard count > 0 else { return }
-        selectedIndex = min(max(0, selectedIndex + delta), count - 1)
+        let next = min(max(0, selectedIndex + delta), count - 1)
+        if next != selectedIndex {
+            selectedIndex = next
+            keyboardScrollTrigger += 1
+        }
     }
 
     private func recordRecent(_ ids: [String]) {
@@ -1737,7 +1952,7 @@ struct VisualEffectBackdrop: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
-// MARK: - Floating Mascot / Glass Orb View
+// MARK: - Hardware-Accelerated CoreAnimation Mascot View (Near-0% CPU, Zero SwiftUI TimelineView Overhead)
 
 struct PetPoseSample {
     var pose: MascotPose
@@ -1747,123 +1962,56 @@ struct PetPoseSample {
     var rotationDeg: Double
     var shadowScale: CGFloat
     var shadowOpacity: Double
+    var isPhysicsActive: Bool
 }
 
 enum DisneyPetRig {
-    static func evaluate(now: TimeInterval, store: SkillStore) -> PetPoseSample {
-        if store.isPetDragging {
-            return PetPoseSample(pose: .offer, scaleX: 0.95, scaleY: 1.06, offsetY: -9, rotationDeg: store.dragTiltDegrees + sin(now * 13.5) * 2.4, shadowScale: 0.68, shadowOpacity: 0.10)
+    static func evaluate(now: TimeInterval, pet: PetAnimatorController) -> PetPoseSample {
+        if pet.isDragging {
+            return PetPoseSample(pose: .offer, scaleX: 0.95, scaleY: 1.06, offsetY: -9, rotationDeg: pet.dragTiltDegrees + sin(now * 13.5) * 2.4, shadowScale: 0.68, shadowOpacity: 0.10, isPhysicsActive: true)
         }
-        let dtCelebrate = now - store.celebrateStartTime
+        let dtCelebrate = now - pet.celebrateStartTime
         if dtCelebrate >= 0 && dtCelebrate < 1.50 {
             let env = exp(-dtCelebrate * 2.1)
             let bounce = abs(sin(dtCelebrate * .pi * 3.6)) * env
             let sy = 1.0 + 0.08 * bounce - 0.035 * (1.0 - bounce) * env
-            return PetPoseSample(pose: .laugh, scaleX: 1.0 / sqrt(max(0.85, sy)), scaleY: sy, offsetY: -11.0 * bounce, rotationDeg: sin(dtCelebrate * .pi * 3.6) * 4.5 * env, shadowScale: 1.0 - 0.2 * bounce, shadowOpacity: 0.20)
+            return PetPoseSample(pose: .laugh, scaleX: 1.0 / sqrt(max(0.85, sy)), scaleY: sy, offsetY: -11.0 * bounce, rotationDeg: sin(dtCelebrate * .pi * 3.6) * 4.5 * env, shadowScale: 1.0 - 0.2 * bounce, shadowOpacity: 0.20, isPhysicsActive: true)
         }
-        let dtLand = now - store.landStartTime
+        let dtLand = now - pet.landStartTime
         if dtLand >= 0 && dtLand < 0.44 {
             if dtLand < 0.10 {
                 let u = sin((dtLand / 0.10) * .pi * 0.5)
-                return PetPoseSample(pose: .idle, scaleX: 1.0 + 0.13 * u, scaleY: 1.0 - 0.14 * u, offsetY: 0, rotationDeg: 0, shadowScale: 1.12, shadowOpacity: 0.24)
+                return PetPoseSample(pose: .idle, scaleX: 1.0 + 0.13 * u, scaleY: 1.0 - 0.14 * u, offsetY: 0, rotationDeg: 0, shadowScale: 1.12, shadowOpacity: 0.24, isPhysicsActive: true)
             } else {
                 let u = (dtLand - 0.10) / 0.34
                 let damp = (1.0 - u) * sin(u * .pi * 2.0)
                 let sy = 1.0 + 0.07 * damp
-                return PetPoseSample(pose: .idle, scaleX: 1.0 / sqrt(sy), scaleY: sy, offsetY: -5.0 * max(0, damp), rotationDeg: 0, shadowScale: 1.0, shadowOpacity: 0.20)
+                return PetPoseSample(pose: .idle, scaleX: 1.0 / sqrt(sy), scaleY: sy, offsetY: -5.0 * max(0, damp), rotationDeg: 0, shadowScale: 1.0, shadowOpacity: 0.20, isPhysicsActive: true)
             }
         }
-        return PetPoseSample(pose: .idle, scaleX: 1.0, scaleY: 1.0, offsetY: 0, rotationDeg: 0, shadowScale: 1.0, shadowOpacity: 0.20)
-    }
-}
-
-struct FloatingMascotView: View {
-    @ObservedObject var store: SkillStore
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { timeline in
-            let now = timeline.date.timeIntervalSinceReferenceDate
-            let sample = DisneyPetRig.evaluate(now: now, store: store)
-            let h = store.petScale.spriteHeight
-
-            ZStack(alignment: .bottom) {
-                if MascotSprites.shared.hasCustomMascot {
-                    Ellipse()
-                        .fill(Color.black.opacity(sample.shadowOpacity))
-                        .frame(width: h * 0.56 * sample.shadowScale, height: h * 0.10 * sample.shadowScale)
-                        .blur(radius: 4)
-                        .offset(y: -4)
-
-                    let activeImage: NSImage? = {
-                        let dtCelebrate = now - store.celebrateStartTime
-                        if dtCelebrate >= 0 && dtCelebrate < 1.50 { return MascotSprites.shared.image(for: .laugh) }
-                        if !MascotSprites.shared.loopFrames.isEmpty {
-                            let speed = (store.isPetHovering || store.isPanelOpen) ? 22.0 : 18.0
-                            return MascotSprites.shared.videoFrame(at: now, fps: speed)
-                        }
-                        return MascotSprites.shared.image(for: sample.pose)
-                    }()
-
-                    if let nsImg = activeImage {
-                        Image(nsImage: nsImg)
-                            .resizable()
-                            .interpolation(.high)
-                            .antialiased(true)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: h, height: h)
-                            .scaleEffect(x: sample.scaleX, y: sample.scaleY, anchor: .bottom)
-                            .rotationEffect(.degrees(sample.rotationDeg), anchor: .bottom)
-                            .offset(y: sample.offsetY - 6)
-                            .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 3)
-                    }
-                } else {
-                    // Default Apple-clean floating glass pill when no custom mascot sprites are installed
-                    HStack(spacing: 6) {
-                        Image(systemName: "square.stack.3d.up")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(AppleUI.primaryLabel)
-                        Text("Skills")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(AppleUI.primaryLabel)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(Capsule().fill(Color.white.opacity(0.92)))
-                    .overlay(Capsule().strokeBorder(AppleUI.hairline, lineWidth: 0.8))
-                    .shadow(color: Color.black.opacity(0.10), radius: 10, y: 4)
-                    .scaleEffect(x: sample.scaleX, y: sample.scaleY, anchor: .bottom)
-                    .offset(y: sample.offsetY - 10)
-                }
-
-                if let bubbleText = currentBubbleText {
-                    Text(bubbleText)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(AppleUI.primaryLabel)
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(Capsule().fill(Color.white.opacity(0.95)).shadow(color: Color.black.opacity(0.10), radius: 6, y: 2))
-                        .overlay(Capsule().strokeBorder(AppleUI.hairline, lineWidth: 0.7))
-                        .offset(y: MascotSprites.shared.hasCustomMascot ? -(h + 11) : -54)
-                        .transition(.scale(scale: 0.88).combined(with: .opacity))
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        }
-    }
-
-    private var currentBubbleText: String? {
-        if let speech = store.petSpeechText { return speech }
-        if !store.multiSelectedIDs.isEmpty && !store.isPanelOpen { return "已选 \(store.multiSelectedIDs.count) 项" }
-        if store.isPetHovering && !store.isPanelOpen && !store.isPetDragging && MascotSprites.shared.hasCustomMascot { return "Skills" }
-        return nil
+        return PetPoseSample(pose: .idle, scaleX: 1.0, scaleY: 1.0, offsetY: 0, rotationDeg: 0, shadowScale: 1.0, shadowOpacity: 0.20, isPhysicsActive: false)
     }
 }
 
 final class InteractivePetHostView: NSView {
     private let store: SkillStore
+    private let pet: PetAnimatorController
     private let onTap: () -> Void
     private let onRightClick: (NSEvent) -> Void
+
+    private let shadowLayer = CAGradientLayer()
+    private let spriteLayer = CALayer()
+    private let fallbackPillLayer = CALayer()
+    private let fallbackLabel = NSTextField(labelWithString: "✦ Skills")
+    private let bubbleContainer = NSView()
+    private let bubbleLabel = NSTextField(labelWithString: "")
+
+    private var animTimer: Timer?
+    private var currentTimerInterval: TimeInterval = 0
+    private var isPausedForVisibility: Bool = false
+    private var lastRenderedContentsPtr: UnsafeMutableRawPointer?
+    private var lastWasIdentityTransform: Bool = false
+
     private var dragStartMouse: NSPoint = .zero
     private var dragStartOrigin: NSPoint = .zero
     private var lastMouseX: CGFloat = 0
@@ -1873,16 +2021,251 @@ final class InteractivePetHostView: NSView {
 
     init(frame: NSRect, store: SkillStore, onTap: @escaping () -> Void, onRightClick: @escaping (NSEvent) -> Void) {
         self.store = store
+        self.pet = store.petAnimator
         self.onTap = onTap
         self.onRightClick = onRightClick
         super.init(frame: frame)
-        let host = NSHostingView(rootView: FloatingMascotView(store: store))
-        host.frame = bounds
-        host.autoresizingMask = [.width, .height]
-        addSubview(host)
+        self.wantsLayer = true
+        self.layer?.masksToBounds = false
+
+        setupLayers()
+        setupBubbleView()
+        layoutMascotLayers()
+
+        pet.onStateChanged = { [weak self] in
+            self?.updateBubbleUI()
+            self?.rescheduleTimerIfNeeded(forceImmediateTick: true)
+        }
+        pet.onBubbleChanged = { [weak self] in
+            self?.updateBubbleUI()
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.setAnimationPaused(true)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.setAnimationPaused(!self.store.showFloatingPet)
+        }
+
+        setAnimationPaused(!store.showFloatingPet)
     }
+
     required init?(coder: NSCoder) { fatalError() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func setupLayers() {
+        guard let root = self.layer else { return }
+
+        if MascotSprites.shared.hasCustomMascot {
+            shadowLayer.type = .radial
+            shadowLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+            shadowLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
+            shadowLayer.colors = [
+                NSColor(white: 0.0, alpha: 0.24).cgColor,
+                NSColor(white: 0.0, alpha: 0.0).cgColor
+            ]
+            root.addSublayer(shadowLayer)
+
+            spriteLayer.contentsGravity = .resizeAspect
+            spriteLayer.magnificationFilter = .trilinear
+            spriteLayer.minificationFilter = .trilinear
+            spriteLayer.anchorPoint = CGPoint(x: 0.5, y: 0.0)
+            spriteLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            spriteLayer.contents = MascotSprites.shared.videoFrame(at: 0) ?? MascotSprites.shared.cgImage(for: .idle)
+            root.addSublayer(spriteLayer)
+        } else {
+            fallbackPillLayer.backgroundColor = NSColor(white: 1.0, alpha: 0.94).cgColor
+            fallbackPillLayer.cornerRadius = 17
+            fallbackPillLayer.borderWidth = 0.8
+            fallbackPillLayer.borderColor = NSColor(white: 0.0, alpha: 0.09).cgColor
+            fallbackPillLayer.shadowColor = NSColor.black.cgColor
+            fallbackPillLayer.shadowOpacity = 0.10
+            fallbackPillLayer.shadowRadius = 8
+            fallbackPillLayer.shadowOffset = CGSize(width: 0, height: -3)
+            root.addSublayer(fallbackPillLayer)
+
+            fallbackLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+            fallbackLabel.textColor = NSColor(calibratedRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
+            fallbackLabel.alignment = .center
+            addSubview(fallbackLabel)
+        }
+    }
+
+    private func setupBubbleView() {
+        bubbleContainer.wantsLayer = true
+        bubbleContainer.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.95).cgColor
+        bubbleContainer.layer?.borderWidth = 0.7
+        bubbleContainer.layer?.borderColor = NSColor(white: 0.0, alpha: 0.08).cgColor
+        bubbleContainer.layer?.shadowColor = NSColor.black.cgColor
+        bubbleContainer.layer?.shadowOpacity = 0.10
+        bubbleContainer.layer?.shadowRadius = 5
+        bubbleContainer.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        bubbleContainer.isHidden = true
+
+        bubbleLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        bubbleLabel.textColor = NSColor(calibratedRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
+        bubbleLabel.lineBreakMode = .byTruncatingTail
+        bubbleContainer.addSubview(bubbleLabel)
+        addSubview(bubbleContainer)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        layoutMascotLayers()
+        updateBubbleUI()
+    }
+
+    func layoutMascotLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let h = store.petScale.spriteHeight
+        let midX = bounds.midX
+
+        if MascotSprites.shared.hasCustomMascot {
+            let sw = h * 0.58
+            let sh = h * 0.12
+            shadowLayer.bounds = CGRect(x: 0, y: 0, width: sw, height: sh)
+            shadowLayer.position = CGPoint(x: midX, y: 5 + sh * 0.5)
+
+            spriteLayer.bounds = CGRect(x: 0, y: 0, width: h, height: h)
+            spriteLayer.position = CGPoint(x: midX, y: 6)
+        } else {
+            let pw: CGFloat = 84
+            let ph: CGFloat = 34
+            fallbackPillLayer.frame = CGRect(x: midX - pw * 0.5, y: 12, width: pw, height: ph)
+            fallbackLabel.sizeToFit()
+            fallbackLabel.frame = CGRect(
+                x: midX - fallbackLabel.frame.width * 0.5,
+                y: 12 + (ph - fallbackLabel.frame.height) * 0.5,
+                width: fallbackLabel.frame.width,
+                height: fallbackLabel.frame.height
+            )
+        }
+        CATransaction.commit()
+    }
+
+    private func updateBubbleUI() {
+        guard let text = pet.activeBubbleText, !text.isEmpty else {
+            bubbleContainer.isHidden = true
+            return
+        }
+        bubbleLabel.stringValue = text
+        bubbleLabel.sizeToFit()
+        let padX: CGFloat = 10
+        let padY: CGFloat = 4.5
+        let bw = min(bounds.width - 6, bubbleLabel.frame.width + padX * 2)
+        let bh = bubbleLabel.frame.height + padY * 2
+        let h = store.petScale.spriteHeight
+        let baseY: CGFloat = MascotSprites.shared.hasCustomMascot ? (h + 11) : 54
+        bubbleContainer.frame = CGRect(x: bounds.midX - bw * 0.5, y: baseY, width: bw, height: bh)
+        bubbleContainer.layer?.cornerRadius = bh * 0.5
+        bubbleLabel.frame = CGRect(x: (bw - min(bw - 12, bubbleLabel.frame.width)) * 0.5, y: padY, width: min(bw - 12, bubbleLabel.frame.width), height: bubbleLabel.frame.height)
+        bubbleContainer.isHidden = false
+    }
+
+    func setAnimationPaused(_ paused: Bool) {
+        isPausedForVisibility = paused
+        if paused {
+            animTimer?.invalidate()
+            animTimer = nil
+            currentTimerInterval = 0
+        } else {
+            rescheduleTimerIfNeeded(forceImmediateTick: true)
+        }
+    }
+
+    private func desiredTimerInterval(now: TimeInterval) -> TimeInterval {
+        if isPausedForVisibility { return 0 }
+        let celebrating = (now - pet.celebrateStartTime) >= 0 && (now - pet.celebrateStartTime) < 1.55
+        let landing = (now - pet.landStartTime) >= 0 && (now - pet.landStartTime) < 0.48
+        if pet.isDragging || pet.isHovering || pet.isPanelOpen || celebrating || landing {
+            return 1.0 / 20.0 // 20fps active responsiveness
+        }
+        if MascotSprites.shared.loopFrameCount > 0 {
+            return 1.0 / 14.0 // 14fps ultra-lightweight desktop idle loop (<0.3% CPU via pure CALayer pointer swap)
+        }
+        return 0 // Static custom PNG or glass pill needs 0fps timer when idle!
+    }
+
+    private func rescheduleTimerIfNeeded(forceImmediateTick: Bool = false) {
+        let now = Date().timeIntervalSinceReferenceDate
+        let target = desiredTimerInterval(now: now)
+        if forceImmediateTick {
+            tickFrame(now: now)
+        }
+        if abs(target - currentTimerInterval) < 0.002 { return }
+        animTimer?.invalidate()
+        animTimer = nil
+        currentTimerInterval = target
+        guard target > 0 else { return }
+
+        let timer = Timer(timeInterval: target, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let t = Date().timeIntervalSinceReferenceDate
+            self.tickFrame(now: t)
+            let nextTarget = self.desiredTimerInterval(now: t)
+            if abs(nextTarget - self.currentTimerInterval) >= 0.002 {
+                self.rescheduleTimerIfNeeded(forceImmediateTick: false)
+            }
+        }
+        timer.tolerance = target > 0.06 ? 0.018 : 0.005
+        RunLoop.main.add(timer, forMode: .common)
+        animTimer = timer
+    }
+
+    private func tickFrame(now: TimeInterval) {
+        guard MascotSprites.shared.hasCustomMascot else { return }
+        let sample = DisneyPetRig.evaluate(now: now, pet: pet)
+
+        let targetCG: CGImage? = {
+            let dtCelebrate = now - pet.celebrateStartTime
+            if dtCelebrate >= 0 && dtCelebrate < 1.50 {
+                return MascotSprites.shared.cgImage(for: .laugh)
+            }
+            if MascotSprites.shared.loopFrameCount > 0 {
+                let speed = (pet.isHovering || pet.isPanelOpen) ? 20.0 : 14.0
+                return MascotSprites.shared.videoFrame(at: now, fps: speed)
+            }
+            return MascotSprites.shared.cgImage(for: sample.pose)
+        }()
+
+        let newPtr = targetCG.map { Unmanaged.passUnretained($0).toOpaque() }
+        let needsContentsSwap = (newPtr != lastRenderedContentsPtr)
+        let needsTransformUpdate = sample.isPhysicsActive || !lastWasIdentityTransform
+
+        guard needsContentsSwap || needsTransformUpdate else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if needsContentsSwap, let cg = targetCG {
+            spriteLayer.contents = cg
+            lastRenderedContentsPtr = newPtr
+        }
+
+        if sample.isPhysicsActive {
+            spriteLayer.position = CGPoint(x: bounds.midX, y: 6.0 - sample.offsetY)
+            var t = CATransform3DIdentity
+            if sample.rotationDeg != 0 {
+                t = CATransform3DRotate(t, CGFloat(-sample.rotationDeg * .pi / 180.0), 0, 0, 1)
+            }
+            t = CATransform3DScale(t, sample.scaleX, sample.scaleY, 1.0)
+            spriteLayer.transform = t
+
+            shadowLayer.opacity = Float(min(1.0, sample.shadowOpacity / 0.24))
+            shadowLayer.transform = CATransform3DMakeScale(sample.shadowScale, sample.shadowScale, 1.0)
+            lastWasIdentityTransform = false
+        } else if !lastWasIdentityTransform {
+            spriteLayer.position = CGPoint(x: bounds.midX, y: 6.0)
+            spriteLayer.transform = CATransform3DIdentity
+            shadowLayer.opacity = Float(0.20 / 0.24)
+            shadowLayer.transform = CATransform3DIdentity
+            lastWasIdentityTransform = true
+        }
+
+        CATransaction.commit()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1892,11 +2275,8 @@ final class InteractivePetHostView: NSView {
         trackingAreaRef = area
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        store.hoverStartTime = Date().timeIntervalSinceReferenceDate
-        store.isPetHovering = true
-    }
-    override func mouseExited(with event: NSEvent) { store.isPetHovering = false }
+    override func mouseEntered(with event: NSEvent) { pet.isHovering = true }
+    override func mouseExited(with event: NSEvent) { pet.isHovering = false }
     override func rightMouseUp(with event: NSEvent) { onRightClick(event) }
 
     override func mouseDown(with event: NSEvent) {
@@ -1914,25 +2294,26 @@ final class InteractivePetHostView: NSView {
         let dy = cur.y - dragStartMouse.y
         if hypot(dx, dy) > 4.0 && !didDrag {
             didDrag = true
-            store.isPetDragging = true
+            pet.isDragging = true
         }
         if didDrag, let win = window {
             let now = Date().timeIntervalSinceReferenceDate
             let dt = max(0.008, now - lastMoveTime)
             let vx = (cur.x - lastMouseX) / CGFloat(dt)
             let targetTilt = Double(min(max(-vx * 0.020, -16.0), 16.0))
-            store.dragTiltDegrees = store.dragTiltDegrees * 0.65 + targetTilt * 0.35
+            pet.dragTiltDegrees = pet.dragTiltDegrees * 0.65 + targetTilt * 0.35
             lastMouseX = cur.x
             lastMoveTime = now
             win.setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy))
+            tickFrame(now: now)
         }
     }
 
     override func mouseUp(with event: NSEvent) {
         if didDrag {
-            store.isPetDragging = false
-            store.dragTiltDegrees = 0
-            store.landStartTime = Date().timeIntervalSinceReferenceDate
+            pet.dragTiltDegrees = 0
+            pet.landStartTime = Date().timeIntervalSinceReferenceDate
+            pet.isDragging = false
             if let frame = window?.frame {
                 UserDefaults.standard.set(frame.origin.x, forKey: "sf_pill_x")
                 UserDefaults.standard.set(frame.origin.y, forKey: "sf_pill_y")
@@ -2376,8 +2757,8 @@ struct SkillPickerView: View {
                                 isMultiSelected: store.multiSelectedIDs.contains(skill.id),
                                 onHover: { inside in
                                     if inside {
-                                        store.selectedIndex = idx
-                                        store.hoveredSkill = skill
+                                        if store.selectedIndex != idx { store.selectedIndex = idx }
+                                        if store.hoveredSkill?.id != skill.id { store.hoveredSkill = skill }
                                     } else if store.hoveredSkill?.id == skill.id {
                                         store.hoveredSkill = nil
                                     }
@@ -2404,9 +2785,10 @@ struct SkillPickerView: View {
                     .padding(.vertical, 5)
                 }
             }
-            .onChange(of: store.selectedIndex) { _, newIdx in
-                guard newIdx >= 0 && newIdx < items.count else { return }
-                proxy.scrollTo(items[newIdx].id, anchor: nil)
+            .onChange(of: store.keyboardScrollTrigger) { _, _ in
+                let idx = store.selectedIndex
+                guard idx >= 0 && idx < items.count else { return }
+                proxy.scrollTo(items[idx].id, anchor: nil)
             }
         }
     }
@@ -2667,7 +3049,7 @@ struct SkillPickerView: View {
             } else if store.panelMode == .online {
                 Text("拉取后自动软链到 ~/.agents/skills").font(.system(size: 10.5)).foregroundColor(AppleUI.tertiaryLabel).lineLimit(1)
             } else {
-                Text("\(store.visibleBaseSkills.count) 个本地技能").font(.system(size: 10.5)).foregroundColor(AppleUI.tertiaryLabel)
+                Text("\(store.visibleSkillCount) 个本地技能").font(.system(size: 10.5)).foregroundColor(AppleUI.tertiaryLabel)
             }
 
             Spacer(minLength: 4)
@@ -2972,10 +3354,10 @@ struct SkillFullDetailView: View {
 }
 
 struct SideQuickLookCardView: View {
-    @ObservedObject var store: SkillStore
+    @ObservedObject var model: QuickLookModel
 
     var body: some View {
-        if let skill = store.hoveredSkill ?? store.highlightedSkill {
+        if let skill = model.skill {
             ZStack {
                 VisualEffectBackdrop()
                 AppleUI.glassTint
@@ -3216,6 +3598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pickerPanel: PickerFloatingPanel!
     var quickLookPanel: PetFloatingPanel!
     var petPanel: PetFloatingPanel!
+    weak var petHostView: InteractivePetHostView?
     let hotkeyManager = GlobalHotkeyManager()
     var globalClickMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
@@ -3234,6 +3617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onRequestClosePanel = { [weak self] in self?.hidePickerPanel() }
         store.onPetVisibilityChanged = { [weak self] visible in
             guard let self = self else { return }
+            self.petHostView?.setAnimationPaused(!visible)
             if visible { self.petPanel.orderFrontRegardless() } else { self.petPanel.orderOut(nil) }
         }
         store.onPetScaleChanged = { [weak self] newScale in
@@ -3241,6 +3625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var frame = self.petPanel.frame
             frame.size = newScale.windowSize
             self.petPanel.setFrame(frame, display: true, animate: true)
+            self.petHostView?.frame = NSRect(origin: .zero, size: newScale.windowSize)
         }
         store.onHotkeyChanged = { [weak self] preset in self?.hotkeyManager.register(preset: preset) }
 
@@ -3393,7 +3778,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.hasShadow = true
         panel.ignoresMouseEvents = true
-        panel.contentView = NSHostingView(rootView: SideQuickLookCardView(store: store))
+        panel.contentView = NSHostingView(rootView: SideQuickLookCardView(model: store.quickLookModel))
         self.quickLookPanel = panel
     }
 
@@ -3416,9 +3801,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               pickerPanel.isVisible,
               store.panelMode == .local,
               store.inspectedSkill == nil,
-              store.hoveredSkill != nil else {
-            quickLookPanel?.orderOut(nil)
+              let hovered = store.hoveredSkill else {
+            if quickLookPanel?.isVisible == true {
+                quickLookPanel?.orderOut(nil)
+            }
+            if store.quickLookModel.skill != nil {
+                store.quickLookModel.skill = nil
+            }
             return
+        }
+        if store.quickLookModel.skill?.id != hovered.id {
+            store.quickLookModel.skill = hovered
         }
         let pf = pickerPanel.frame
         let activeScreen = NSScreen.screens.first(where: { $0.frame.intersects(pf) }) ?? NSScreen.main
@@ -3468,7 +3861,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onTap: { [weak self] in self?.togglePickerPanel(anchorToPet: true) },
             onRightClick: { [weak self] event in self?.popContextMenu(fromStatusBar: false, event: event) }
         )
+        hostView.autoresizingMask = [.width, .height]
         panel.contentView = hostView
+        self.petHostView = hostView
         self.petPanel = panel
         if store.showFloatingPet { panel.orderFrontRegardless() }
     }
@@ -3497,16 +3892,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showPickerPanel(anchorToPet: Bool = true) {
-        store.reloadSkills()
         positionPickerPanel(anchorToPet: anchorToPet)
         store.isPanelOpen = true
-        store.hoverStartTime = Date().timeIntervalSinceReferenceDate
         pickerPanel.makeKeyAndOrderFront(nil)
         if store.panelMode == .optimizer {
             store.focusPromptTrigger += 1
         } else {
             store.focusSearchTrigger += 1
         }
+        // Incremental stat()-cached scan in background so opening panel is 0ms instant!
+        store.reloadSkillsAsync()
     }
 
     func hidePickerPanel() {
@@ -3542,10 +3937,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - CLI Self-Test
 
 if CommandLine.arguments.contains("--self-test") {
+    let t0 = CFAbsoluteTimeGetCurrent()
     let skills = SkillScanner.scanAll()
+    let t1 = CFAbsoluteTimeGetCurrent()
+    _ = SkillScanner.scanAll()
+    let t2 = CFAbsoluteTimeGetCurrent()
+    let coldMs = String(format: "%.2f", (t1 - t0) * 1000)
+    let hotMs = String(format: "%.2f", (t2 - t1) * 1000)
     let nonBuiltin = skills.filter { !$0.isSystemBuiltin }
     let emptyDesc = skills.filter { $0.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    print("SELF_TEST_OK total=\(skills.count) user_skills=\(nonBuiltin.count) empty_summaries=\(emptyDesc.count) custom_mascot=\(MascotSprites.shared.hasCustomMascot) video_loop_frames=\(MascotSprites.shared.loopFrames.count)")
+    print("SELF_TEST_OK total=\(skills.count) user_skills=\(nonBuiltin.count) empty_summaries=\(emptyDesc.count) scan_cold_ms=\(coldMs) scan_cached_ms=\(hotMs) custom_mascot=\(MascotSprites.shared.hasCustomMascot) video_loop_frames=\(MascotSprites.shared.loopFrames.count)")
     if CommandLine.arguments.contains("--test-optimizer") {
         let cases = [
             "我脑子里有个做AI小工具的想法但很乱，帮我理出最核心的MVP切入点、取舍和第一步怎么做",
@@ -3689,6 +4090,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-detail-preview"),
             store.inspectedSkill = target
         } else {
             store.hoveredSkill = target
+            store.quickLookModel.skill = target
             if let t = target, let i = store.filteredSkills.firstIndex(of: t) {
                 store.selectedIndex = i
             }
@@ -3708,7 +4110,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-detail-preview"),
         } else {
             root = AnyView(
                 HStack(alignment: .top, spacing: 10) {
-                    SideQuickLookCardView(store: store)
+                    SideQuickLookCardView(model: store.quickLookModel)
                         .shadow(color: Color.black.opacity(0.12), radius: 14, y: 6)
                         .padding(.top, 44)
                     SkillPickerView(store: store)
