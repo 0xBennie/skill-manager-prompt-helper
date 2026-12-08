@@ -1246,6 +1246,13 @@ enum MascotPose: String {
     case offer = "pose_offer"
 }
 
+enum MascotTrack: String, CaseIterable {
+    case idle = "loop"
+    case hover = "loop_hover"
+    case poke = "loop_poke"
+    case celebrate = "loop_celebrate"
+}
+
 final class MascotSprites {
     static let shared = MascotSprites()
 
@@ -1254,16 +1261,27 @@ final class MascotSprites {
     let offerCG: CGImage?
     let menubarIcon: NSImage?
     private let framesLock = NSLock()
-    private var _loopFrames: [CGImage] = []
+    private var _tracks: [MascotTrack: [CGImage]] = [:]
+
     var loopFrames: [CGImage] {
         framesLock.lock()
         defer { framesLock.unlock() }
-        return _loopFrames
+        return _tracks[.idle] ?? []
     }
     var loopFrameCount: Int {
+        frameCount(for: .idle)
+    }
+
+    func frameCount(for track: MascotTrack) -> Int {
         framesLock.lock()
         defer { framesLock.unlock() }
-        return _loopFrames.count
+        return _tracks[track]?.count ?? 0
+    }
+
+    var trackSummary: String {
+        framesLock.lock()
+        defer { framesLock.unlock() }
+        return MascotTrack.allCases.map { "\($0.rawValue)=\(_tracks[$0]?.count ?? 0)" }.joined(separator: ",")
     }
 
     var hasCustomMascot: Bool {
@@ -1308,6 +1326,24 @@ final class MascotSprites {
         return ctx.makeImage() ?? raw
     }
 
+    private static func decodeTrackURLs(_ urls: [URL], maxPixel: Int = 228) -> [CGImage] {
+        guard !urls.isEmpty else { return [] }
+        let count = urls.count
+        let buffer = UnsafeMutablePointer<CGImage?>.allocate(capacity: count)
+        buffer.initialize(repeating: nil, count: count)
+        DispatchQueue.concurrentPerform(iterations: count) { idx in
+            buffer[idx] = Self.decodeNativeCALayerCGImage(at: urls[idx], maxPixel: maxPixel)
+        }
+        var decoded: [CGImage] = []
+        decoded.reserveCapacity(count)
+        for i in 0..<count {
+            if let cg = buffer[i] { decoded.append(cg) }
+        }
+        buffer.deinitialize(count: count)
+        buffer.deallocate()
+        return decoded
+    }
+
     private init() {
         let externalDir = LocalConfigManager.shared.mascotDir
         func resolveURL(_ name: String) -> URL? {
@@ -1326,53 +1362,49 @@ final class MascotSprites {
         self.offerCG = resolveURL("pose_offer").flatMap { Self.decodeNativeCALayerCGImage(at: $0, maxPixel: 272) }
         self.menubarIcon = resolveURL("menubar_color").flatMap { NSImage(contentsOf: $0) }
 
-        var loopURLs: [URL] = []
-        let candidateDirs: [URL] = [
-            URL(fileURLWithPath: "\(externalDir)/loop"),
-            Bundle.main.resourceURL?.appendingPathComponent("loop")
-        ].compactMap { $0 }
+        var urlsByTrack: [MascotTrack: [URL]] = [:]
+        for track in MascotTrack.allCases {
+            let folder = track.rawValue
+            let candidateDirs: [URL] = [
+                URL(fileURLWithPath: "\(externalDir)/\(folder)"),
+                Bundle.main.resourceURL?.appendingPathComponent(folder)
+            ].compactMap { $0 }
 
-        for dir in candidateDirs {
-            if let list = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                let sorted = list
-                    .filter { $0.pathExtension.lowercased() == "png" && $0.lastPathComponent.hasPrefix("loop_") }
-                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                if !sorted.isEmpty {
-                    loopURLs = sorted
-                    break
+            for dir in candidateDirs {
+                if let list = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    let sorted = list
+                        .filter { $0.pathExtension.lowercased() == "png" && $0.lastPathComponent.hasPrefix("loop_") }
+                        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    if !sorted.isEmpty {
+                        urlsByTrack[track] = sorted
+                        break
+                    }
                 }
             }
         }
-        self.hasLoopFiles = !loopURLs.isEmpty
+        self.hasLoopFiles = !urlsByTrack.isEmpty
 
-        if !loopURLs.isEmpty {
-            let decodeBlock = { [weak self] in
-                let count = loopURLs.count
-                let buffer = UnsafeMutablePointer<CGImage?>.allocate(capacity: count)
-                buffer.initialize(repeating: nil, count: count)
-                DispatchQueue.concurrentPerform(iterations: count) { idx in
-                    buffer[idx] = Self.decodeNativeCALayerCGImage(at: loopURLs[idx], maxPixel: 240)
+        if !urlsByTrack.isEmpty {
+            let decodeAll = { [weak self] in
+                var loaded: [MascotTrack: [CGImage]] = [:]
+                for track in MascotTrack.allCases {
+                    if let urls = urlsByTrack[track] {
+                        loaded[track] = Self.decodeTrackURLs(urls, maxPixel: 228)
+                    }
                 }
-                var decoded: [CGImage] = []
-                decoded.reserveCapacity(count)
-                for i in 0..<count {
-                    if let cg = buffer[i] { decoded.append(cg) }
-                }
-                buffer.deinitialize(count: count)
-                buffer.deallocate()
                 guard let self = self else { return }
                 self.framesLock.lock()
-                self._loopFrames = decoded
+                self._tracks = loaded
                 self.framesLock.unlock()
             }
             if CommandLine.arguments.contains("--self-test") {
-                decodeBlock()
+                decodeAll()
             } else {
-                // Decode first frame synchronously for instant first paint, decode rest in parallel off main thread!
-                if let first = Self.decodeNativeCALayerCGImage(at: loopURLs[0], maxPixel: 240) {
-                    self._loopFrames = [first]
+                if let firstIdle = urlsByTrack[.idle]?.first,
+                   let cg = Self.decodeNativeCALayerCGImage(at: firstIdle, maxPixel: 228) {
+                    self._tracks[.idle] = [cg]
                 }
-                DispatchQueue.global(qos: .userInitiated).async(execute: decodeBlock)
+                DispatchQueue.global(qos: .userInitiated).async(execute: decodeAll)
             }
         }
     }
@@ -1385,15 +1417,17 @@ final class MascotSprites {
         }
     }
 
-    func videoFrame(at time: TimeInterval, fps: Double = 18.0) -> CGImage? {
+    func videoFrame(for track: MascotTrack = .idle, at time: TimeInterval, fps: Double = 18.0, oneShot: Bool = false) -> CGImage? {
         framesLock.lock()
-        let count = _loopFrames.count
+        let arr = _tracks[track] ?? _tracks[.idle] ?? []
+        let count = arr.count
         guard count > 0 else {
             framesLock.unlock()
             return idleCG
         }
-        let idx = Int(floor(time * fps)) % count
-        let img = _loopFrames[max(0, idx)]
+        let rawIdx = max(0, Int(floor(time * fps)))
+        let idx = oneShot ? min(count - 1, rawIdx) : (rawIdx % count)
+        let img = arr[idx]
         framesLock.unlock()
         return img
     }
@@ -1406,22 +1440,58 @@ final class QuickLookModel: ObservableObject {
 }
 
 final class PetAnimatorController {
-    var isHovering: Bool = false { didSet { onStateChanged?() } }
+    static let hoverQuips = [
+        "看啥？别盯我屁股…",
+        "有大白话直接拖给我",
+        "拍拍屁股，随时开干",
+        "点我挑 Skill · ⌥点我耍帅"
+    ]
+    static let pokeQuips = [
+        "咳…刚在思考第一性原理",
+        "没抠！本龙只是在热身",
+        "帅不帅就完事了",
+        "再戳屁股给你写个 Bug"
+    ]
+
+    var isHovering: Bool = false {
+        didSet {
+            if isHovering && !oldValue {
+                hoverEnterTime = Date().timeIntervalSinceReferenceDate
+                hoverQuipIndex = (hoverQuipIndex + 1) % Self.hoverQuips.count
+            }
+            onStateChanged?()
+        }
+    }
+    var isDropTargeting: Bool = false { didSet { onStateChanged?() } }
     var isDragging: Bool = false { didSet { onStateChanged?() } }
     var isPanelOpen: Bool = false { didSet { onStateChanged?() } }
     var dragTiltDegrees: Double = 0.0
+    var hoverEnterTime: TimeInterval = 0
     var landStartTime: TimeInterval = -10
+    var pokeStartTime: TimeInterval = -10
     var celebrateStartTime: TimeInterval = -10
     var speechText: String? = nil { didSet { onBubbleChanged?() } }
     var multiSelectedCount: Int = 0 { didSet { onBubbleChanged?() } }
 
+    private var hoverQuipIndex: Int = 0
+    private var pokeQuipIndex: Int = 0
+
     var onStateChanged: (() -> Void)?
     var onBubbleChanged: (() -> Void)?
 
+    func nextPokeQuip() -> String {
+        let q = Self.pokeQuips[pokeQuipIndex % Self.pokeQuips.count]
+        pokeQuipIndex += 1
+        return q
+    }
+
     var activeBubbleText: String? {
+        if isDropTargeting { return "松手投喂 → 秒转高精 Prompt" }
         if let s = speechText { return s }
         if multiSelectedCount > 0 && !isPanelOpen { return "已选 \(multiSelectedCount) 项" }
-        if isHovering && !isPanelOpen && !isDragging && MascotSprites.shared.hasCustomMascot { return "Skills" }
+        if isHovering && !isPanelOpen && !isDragging && MascotSprites.shared.hasCustomMascot {
+            return Self.hoverQuips[hoverQuipIndex % Self.hoverQuips.count]
+        }
         return nil
     }
 }
@@ -1850,8 +1920,20 @@ final class SkillStore: ObservableObject {
         petAnimator.celebrateStartTime = now
         petAnimator.speechText = speech
         petAnimator.onStateChanged?()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) { [weak self] in
+        let dur: TimeInterval = MascotSprites.shared.frameCount(for: .celebrate) > 0 ? 3.85 : 1.65
+        DispatchQueue.main.asyncAfter(deadline: .now() + dur) { [weak self] in
             guard let self = self, self.petAnimator.celebrateStartTime == now else { return }
+            self.petAnimator.speechText = nil
+        }
+    }
+
+    func triggerSassyPoke(customSpeech: String? = nil) {
+        let now = Date().timeIntervalSinceReferenceDate
+        petAnimator.pokeStartTime = now
+        petAnimator.speechText = customSpeech ?? petAnimator.nextPokeQuip()
+        petAnimator.onStateChanged?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.85) { [weak self] in
+            guard let self = self, self.petAnimator.pokeStartTime == now else { return }
             self.petAnimator.speechText = nil
         }
     }
@@ -1976,8 +2058,12 @@ enum DisneyPetRig {
         if pet.isDragging {
             return PetPoseSample(pose: .offer, scaleX: 0.95, scaleY: 1.06, offsetY: -9, rotationDeg: pet.dragTiltDegrees + sin(now * 13.5) * 2.4, shadowScale: 0.68, shadowOpacity: 0.10, isPhysicsActive: true)
         }
+        if pet.isDropTargeting {
+            let pulse = 1.0 + 0.045 * sin(now * 10.0)
+            return PetPoseSample(pose: .offer, scaleX: pulse, scaleY: pulse, offsetY: -5, rotationDeg: 0, shadowScale: 0.92, shadowOpacity: 0.18, isPhysicsActive: true)
+        }
         let dtCelebrate = now - pet.celebrateStartTime
-        if dtCelebrate >= 0 && dtCelebrate < 1.50 {
+        if dtCelebrate >= 0 && dtCelebrate < 1.50 && MascotSprites.shared.frameCount(for: .celebrate) == 0 {
             let env = exp(-dtCelebrate * 2.1)
             let bounce = abs(sin(dtCelebrate * .pi * 3.6)) * env
             let sy = 1.0 + 0.08 * bounce - 0.035 * (1.0 - bounce) * env
@@ -2005,6 +2091,7 @@ final class InteractivePetHostView: NSView {
     private let onTap: () -> Void
     private let onRightClick: (NSEvent) -> Void
     var onDragged: (() -> Void)?
+    var onFeedText: ((String) -> Void)?
 
     private let shadowLayer = CAGradientLayer()
     private let spriteLayer = CALayer()
@@ -2023,6 +2110,7 @@ final class InteractivePetHostView: NSView {
     private var dragStartOrigin: NSPoint = .zero
     private var lastMouseX: CGFloat = 0
     private var lastMoveTime: TimeInterval = 0
+    private var shakeDistanceAccum: CGFloat = 0
     private var didDrag: Bool = false
     private var trackingAreaRef: NSTrackingArea?
 
@@ -2034,6 +2122,7 @@ final class InteractivePetHostView: NSView {
         super.init(frame: frame)
         self.wantsLayer = true
         self.layer?.masksToBounds = false
+        self.registerForDraggedTypes([.string])
 
         setupLayers()
         setupBubbleView()
@@ -2184,15 +2273,16 @@ final class InteractivePetHostView: NSView {
 
     private func desiredTimerInterval(now: TimeInterval) -> TimeInterval {
         if isPausedForVisibility { return 0 }
-        let celebrating = (now - pet.celebrateStartTime) >= 0 && (now - pet.celebrateStartTime) < 1.55
+        let celebrating = (now - pet.celebrateStartTime) >= 0 && (now - pet.celebrateStartTime) < 4.05
+        let poking = (now - pet.pokeStartTime) >= 0 && (now - pet.pokeStartTime) < 4.05
         let landing = (now - pet.landStartTime) >= 0 && (now - pet.landStartTime) < 0.48
-        if pet.isDragging || pet.isHovering || pet.isPanelOpen || celebrating || landing {
-            return 1.0 / 20.0 // 20fps active responsiveness
+        if pet.isDragging || pet.isDropTargeting || pet.isHovering || pet.isPanelOpen || celebrating || poking || landing {
+            return 1.0 / 18.0 // 18fps native Omni clip cadence
         }
         if MascotSprites.shared.loopFrameCount > 0 {
             return 1.0 / 14.0 // 14fps ultra-lightweight desktop idle loop (<0.3% CPU via pure CALayer pointer swap)
         }
-        return 0 // Static custom PNG or glass pill needs 0fps timer when idle!
+        return 0
     }
 
     private func rescheduleTimerIfNeeded(forceImmediateTick: Bool = false) {
@@ -2226,13 +2316,35 @@ final class InteractivePetHostView: NSView {
         let sample = DisneyPetRig.evaluate(now: now, pet: pet)
 
         let targetCG: CGImage? = {
+            // 1. Highest priority: S03 Cool Sunglasses Hip-Slap & Finger-Gun Celebration (4.0s)
             let dtCelebrate = now - pet.celebrateStartTime
-            if dtCelebrate >= 0 && dtCelebrate < 1.50 {
-                return MascotSprites.shared.cgImage(for: .laugh)
+            if dtCelebrate >= 0 && dtCelebrate < 4.0 {
+                if MascotSprites.shared.frameCount(for: .celebrate) > 0 {
+                    return MascotSprites.shared.videoFrame(for: .celebrate, at: dtCelebrate, fps: 18.0, oneShot: true)
+                } else if dtCelebrate < 1.50 {
+                    return MascotSprites.shared.cgImage(for: .laugh)
+                }
             }
+            // 2. S02 Cheeky Butt-Scratch Caught-in-the-Act -> Cool Hair-Slick Wink (4.0s)
+            let dtPoke = now - pet.pokeStartTime
+            if dtPoke >= 0 && dtPoke < 4.0 && MascotSprites.shared.frameCount(for: .poke) > 0 {
+                return MascotSprites.shared.videoFrame(for: .poke, at: dtPoke, fps: 18.0, oneShot: true)
+            }
+            // 3. S01 Mouse Hover Over-the-Shoulder Butt-Rub & Wink Seamless Loop
+            if (pet.isHovering || pet.isDropTargeting) && MascotSprites.shared.frameCount(for: .hover) > 0 {
+                return MascotSprites.shared.videoFrame(for: .hover, at: max(0, now - pet.hoverEnterTime), fps: 18.0, oneShot: false)
+            }
+            // 4. Spontaneous Desktop Idle Antics: every 36s while panel closed, sneaks in 4s S02 butt-scratch -> slick head!
+            if !pet.isPanelOpen && !pet.isDragging && MascotSprites.shared.frameCount(for: .poke) > 0 {
+                let cyclePos = now.truncatingRemainder(dividingBy: 36.0)
+                if cyclePos >= 28.0 && cyclePos < 32.0 {
+                    return MascotSprites.shared.videoFrame(for: .poke, at: cyclePos - 28.0, fps: 18.0, oneShot: true)
+                }
+            }
+            // 5. Baseline Waving & Belly-Pat Loop
             if MascotSprites.shared.loopFrameCount > 0 {
-                let speed = (pet.isHovering || pet.isPanelOpen) ? 20.0 : 14.0
-                return MascotSprites.shared.videoFrame(at: now, fps: speed)
+                let speed = pet.isPanelOpen ? 18.0 : 14.0
+                return MascotSprites.shared.videoFrame(for: .idle, at: now, fps: speed, oneShot: false)
             }
             return MascotSprites.shared.cgImage(for: sample.pose)
         }()
@@ -2286,12 +2398,37 @@ final class InteractivePetHostView: NSView {
     override func mouseExited(with event: NSEvent) { pet.isHovering = false }
     override func rightMouseUp(with event: NSEvent) { onRightClick(event) }
 
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingPasteboard.canReadObject(forClasses: [NSString.self], options: nil) {
+            pet.hoverEnterTime = Date().timeIntervalSinceReferenceDate
+            pet.isDropTargeting = true
+            return .copy
+        }
+        return []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        pet.isDropTargeting = false
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        pet.isDropTargeting = false
+        guard let dropped = sender.draggingPasteboard.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !dropped.isEmpty else {
+            return false
+        }
+        onFeedText?(dropped)
+        return true
+    }
+
     override func mouseDown(with event: NSEvent) {
         let loc = NSEvent.mouseLocation
         dragStartMouse = loc
         dragStartOrigin = window?.frame.origin ?? .zero
         lastMouseX = loc.x
         lastMoveTime = Date().timeIntervalSinceReferenceDate
+        shakeDistanceAccum = 0
         didDrag = false
     }
 
@@ -2306,6 +2443,8 @@ final class InteractivePetHostView: NSView {
         if didDrag, let win = window {
             let now = Date().timeIntervalSinceReferenceDate
             let dt = max(0.008, now - lastMoveTime)
+            let stepX = abs(cur.x - lastMouseX)
+            shakeDistanceAccum += stepX
             let vx = (cur.x - lastMouseX) / CGFloat(dt)
             let targetTilt = Double(min(max(-vx * 0.020, -16.0), 16.0))
             pet.dragTiltDegrees = pet.dragTiltDegrees * 0.65 + targetTilt * 0.35
@@ -2323,11 +2462,20 @@ final class InteractivePetHostView: NSView {
             pet.landStartTime = Date().timeIntervalSinceReferenceDate
             pet.isDragging = false
             onDragged?()
+            if shakeDistanceAccum > 420 {
+                store.triggerSassyPoke(customSpeech: "别晃了，圆屁股快散架了！")
+            }
             if let frame = window?.frame {
                 UserDefaults.standard.set(frame.origin.x, forKey: "sf_pill_x")
                 UserDefaults.standard.set(frame.origin.y, forKey: "sf_pill_y")
             }
+        } else if event.modifierFlags.contains(.option) || event.clickCount >= 2 {
+            // Option-click or double-poke triggers S02 Cheeky Butt-Scratch -> Cool Hair-Slick Wink without closing panel!
+            store.triggerSassyPoke()
         } else {
+            if store.isPanelOpen {
+                store.triggerSassyPoke()
+            }
             onTap()
         }
     }
@@ -4140,6 +4288,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "打开 Skills (\(store.hotkeyPreset.displayLabel))", action: #selector(openFromMenu), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "打开 Prompt 优化工坊", action: #selector(openOptimizerFromMenu), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "同步 GitHub 最新 Skills", action: #selector(syncFromMenu), keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "逗一下奶龙 · 摸臀耍帅", action: #selector(pokeMascotFromMenu), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "墨镜大佬 · 拍臀比枪秀", action: #selector(celebrateMascotFromMenu), keyEquivalent: ""))
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: store.showFloatingPet ? "隐藏桌面悬浮组件" : "显示桌面悬浮组件", action: #selector(togglePetFromMenu), keyEquivalent: ""))
         let sizeMenu = NSMenu()
         for sc in PetScalePreset.allCases {
@@ -4171,6 +4323,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showPickerPanel(anchorToPet: store.showFloatingPet)
     }
     @objc private func syncFromMenu() { store.syncAllGitHubRepos() }
+    @objc private func pokeMascotFromMenu() { store.triggerSassyPoke() }
+    @objc private func celebrateMascotFromMenu() { store.triggerCelebration(speech: "墨镜一戴，Prompt 我最帅") }
     @objc private func togglePetFromMenu() { store.showFloatingPet.toggle() }
     @objc private func quitApp() { NSApp.terminate(nil) }
     @objc private func selectPetScale(_ sender: NSMenuItem) {
@@ -4323,6 +4477,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hostView.onDragged = { [weak self] in
             guard let self = self, self.pickerPanel.isVisible else { return }
             self.syncPickerToPet(preserveDockSide: true)
+        }
+        hostView.onFeedText = { [weak self] droppedText in
+            guard let self = self else { return }
+            self.store.promptRawInput = droppedText
+            self.store.switchMode(.optimizer)
+            self.showPickerPanel(anchorToPet: true)
+            self.store.triggerCelebration(speech: "收到投喂！精修中…")
         }
         hostView.autoresizingMask = [.width, .height]
         panel.contentView = hostView
@@ -4483,7 +4644,7 @@ if CommandLine.arguments.contains("--self-test") {
     let hotMs = String(format: "%.2f", (t2 - t1) * 1000)
     let nonBuiltin = skills.filter { !$0.isSystemBuiltin }
     let emptyDesc = skills.filter { $0.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    print("SELF_TEST_OK total=\(skills.count) user_skills=\(nonBuiltin.count) empty_summaries=\(emptyDesc.count) scan_cold_ms=\(coldMs) scan_cached_ms=\(hotMs) custom_mascot=\(MascotSprites.shared.hasCustomMascot) video_loop_frames=\(MascotSprites.shared.loopFrames.count)")
+    print("SELF_TEST_OK total=\(skills.count) user_skills=\(nonBuiltin.count) empty_summaries=\(emptyDesc.count) scan_cold_ms=\(coldMs) scan_cached_ms=\(hotMs) custom_mascot=\(MascotSprites.shared.hasCustomMascot) tracks=[\(MascotSprites.shared.trackSummary)]")
     if CommandLine.arguments.contains("--test-optimizer") {
         let cases = [
             "我脑子里有个做AI小工具的想法但很乱，帮我理出最核心的MVP切入点、取舍和第一步怎么做",

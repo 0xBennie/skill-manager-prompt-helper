@@ -13,10 +13,12 @@ mkdir -p "${APP_BUNDLE}/Contents/Resources"
 
 if [ -d "${SCRIPT_DIR}/assets/mascot" ]; then
     cp -f "${SCRIPT_DIR}/assets/mascot/"*.png "${APP_BUNDLE}/Contents/Resources/" 2>/dev/null || true
-    if [ -d "${SCRIPT_DIR}/assets/mascot/loop" ]; then
-        mkdir -p "${APP_BUNDLE}/Contents/Resources/loop"
-        cp -f "${SCRIPT_DIR}/assets/mascot/loop/"*.png "${APP_BUNDLE}/Contents/Resources/loop/" 2>/dev/null || true
-    fi
+    for sub in loop loop_hover loop_poke loop_celebrate; do
+        if [ -d "${SCRIPT_DIR}/assets/mascot/${sub}" ]; then
+            mkdir -p "${APP_BUNDLE}/Contents/Resources/${sub}"
+            cp -f "${SCRIPT_DIR}/assets/mascot/${sub}/"*.png "${APP_BUNDLE}/Contents/Resources/${sub}/" 2>/dev/null || true
+        fi
+    done
 fi
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<'PLIST'
