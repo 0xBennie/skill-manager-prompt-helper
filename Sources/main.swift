@@ -1251,6 +1251,20 @@ enum MascotTrack: String, CaseIterable {
     case hover = "loop_hover"
     case poke = "loop_poke"
     case celebrate = "loop_celebrate"
+    case sleepy = "loop_sleepy"
+    case angry = "loop_angry"
+}
+
+enum PetBodyZone {
+    case head
+    case belly
+    case butt
+}
+
+enum EdgePeekSide {
+    case none
+    case left
+    case right
 }
 
 final class MascotSprites {
@@ -1442,15 +1456,34 @@ final class QuickLookModel: ObservableObject {
 final class PetAnimatorController {
     static let hoverQuips = [
         "看啥？别盯我屁股…",
-        "有大白话直接拖给我",
+        "双指滚轮能在我身上撸龙",
         "拍拍屁股，随时开干",
-        "点我挑 Skill · ⌥点我耍帅"
+        "点我挑 Skill · ⌥点不同部位有彩蛋"
     ]
-    static let pokeQuips = [
-        "咳…刚在思考第一性原理",
+    static let headQuips = [
+        "摸头长不高啦…",
+        "脑瓜里装了 115 个 Skill",
+        "再撸两下本龙要犯困了…"
+    ]
+    static let bellyQuips = [
+        "噗！奶油肚是软胶做的！",
+        "别戳肚皮，全是干货 Prompt",
+        "咳…刚在思考第一性原理"
+    ]
+    static let buttQuips = [
+        "啪！圆屁股手感 Q 弹吧？",
         "没抠！本龙只是在热身",
-        "帅不帅就完事了",
-        "再戳屁股给你写个 Bug"
+        "再拍屁股要按 Token 收费了"
+    ]
+    static let rubQuips = [
+        "嗯～再往下搓两下…",
+        "手法专业，这波舒服了",
+        "呼噜呼噜…好爽别停"
+    ]
+    static let angryQuips = [
+        "戳够5下了！本龙生气跺脚了！",
+        "够了啊！再戳把你写成八股文！",
+        "气鼓鼓！快拿大白话来哄我！"
     ]
 
     var isHovering: Bool = false {
@@ -1465,31 +1498,52 @@ final class PetAnimatorController {
     var isDropTargeting: Bool = false { didSet { onStateChanged?() } }
     var isDragging: Bool = false { didSet { onStateChanged?() } }
     var isPanelOpen: Bool = false { didSet { onStateChanged?() } }
+    var edgePeekSide: EdgePeekSide = .none { didSet { onStateChanged?() } }
+    /// 0 = fully out on screen, 1 = tucked 52% into screen edge peeking out
+    var edgePeekProgress: CGFloat = 0.0
+    /// Horizontal shift (pt) & tilt (deg) when tracking a nearby cursor
+    var cursorShiftX: CGFloat = 0.0
+    var cursorLeanDeg: Double = 0.0
+
     var dragTiltDegrees: Double = 0.0
     var hoverEnterTime: TimeInterval = 0
     var landStartTime: TimeInterval = -10
+    var jellyBellyStartTime: TimeInterval = -10
+    var headSquishStartTime: TimeInterval = -10
+    var rubImpulseTime: TimeInterval = -10
+    var rubPhase: Double = 0.0
     var pokeStartTime: TimeInterval = -10
+    var sleepyStartTime: TimeInterval = -10
+    var angryStartTime: TimeInterval = -10
     var celebrateStartTime: TimeInterval = -10
+
     var speechText: String? = nil { didSet { onBubbleChanged?() } }
+    var clipboardOfferText: String? = nil { didSet { onBubbleChanged?() } }
     var multiSelectedCount: Int = 0 { didSet { onBubbleChanged?() } }
 
     private var hoverQuipIndex: Int = 0
-    private var pokeQuipIndex: Int = 0
+    private var zoneQuipCounter: Int = 0
 
     var onStateChanged: (() -> Void)?
     var onBubbleChanged: (() -> Void)?
 
-    func nextPokeQuip() -> String {
-        let q = Self.pokeQuips[pokeQuipIndex % Self.pokeQuips.count]
-        pokeQuipIndex += 1
+    func nextQuip(from pool: [String]) -> String {
+        guard !pool.isEmpty else { return "" }
+        let q = pool[zoneQuipCounter % pool.count]
+        zoneQuipCounter += 1
         return q
+    }
+
+    var isClipboardOfferActive: Bool {
+        clipboardOfferText != nil && !isDropTargeting
     }
 
     var activeBubbleText: String? {
         if isDropTargeting { return "松手投喂 → 秒转高精 Prompt" }
+        if clipboardOfferText != nil { return "✦ 点我转高精 Prompt" }
         if let s = speechText { return s }
         if multiSelectedCount > 0 && !isPanelOpen { return "已选 \(multiSelectedCount) 项" }
-        if isHovering && !isPanelOpen && !isDragging && MascotSprites.shared.hasCustomMascot {
+        if isHovering && !isPanelOpen && !isDragging && edgePeekProgress < 0.35 && MascotSprites.shared.hasCustomMascot {
             return Self.hoverQuips[hoverQuipIndex % Self.hoverQuips.count]
         }
         return nil
@@ -1550,6 +1604,16 @@ final class SkillStore: ObservableObject {
             onPetVisibilityChanged?(showFloatingPet)
         }
     }
+    @Published var clipboardSenseEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(clipboardSenseEnabled, forKey: "sf_clip_sense")
+            if !clipboardSenseEnabled { petAnimator.clipboardOfferText = nil }
+        }
+    }
+    var lastInternalClipboardCount: Int = NSPasteboard.general.changeCount
+    private var lastPokeTimestamp: TimeInterval = 0
+    private var pokeComboCount: Int = 0
+    private var rubAccumulated: CGFloat = 0
     @Published var petScale: PetScalePreset {
         didSet {
             UserDefaults.standard.set(petScale.rawValue, forKey: "sf_pet_scale")
@@ -1642,6 +1706,7 @@ final class SkillStore: ObservableObject {
         self.includeBuiltins = UserDefaults.standard.object(forKey: "sf_include_builtins") as? Bool ?? false
         self.autoCloseOnCopy = UserDefaults.standard.object(forKey: "sf_auto_close") as? Bool ?? true
         self.showFloatingPet = UserDefaults.standard.object(forKey: "sf_show_pill") as? Bool ?? true
+        self.clipboardSenseEnabled = UserDefaults.standard.object(forKey: "sf_clip_sense") as? Bool ?? true
         let savedScale = UserDefaults.standard.string(forKey: "sf_pet_scale") ?? PetScalePreset.standard.rawValue
         self.petScale = PetScalePreset(rawValue: savedScale) ?? .standard
         let savedHotkey = UserDefaults.standard.string(forKey: "sf_hotkey_preset") ?? HotkeyPreset.optSpace.rawValue
@@ -1927,14 +1992,104 @@ final class SkillStore: ObservableObject {
         }
     }
 
-    func triggerSassyPoke(customSpeech: String? = nil) {
+    func triggerSassyPoke(zone: PetBodyZone = .butt, customSpeech: String? = nil) {
         let now = Date().timeIntervalSinceReferenceDate
-        petAnimator.pokeStartTime = now
-        petAnimator.speechText = customSpeech ?? petAnimator.nextPokeQuip()
+        petAnimator.clipboardOfferText = nil
+
+        if now - lastPokeTimestamp < 2.5 {
+            pokeComboCount += 1
+        } else {
+            pokeComboCount = 1
+        }
+        lastPokeTimestamp = now
+
+        // 5-poke combo triggers S05 Grumpy Tantrum Stomp!
+        if pokeComboCount >= 5 {
+            pokeComboCount = 0
+            triggerAngryTantrum(customSpeech: customSpeech)
+            return
+        }
+
+        let comboBadge = pokeComboCount >= 3 ? " (连戳×\(pokeComboCount))" : ""
+        let msg: String
+        switch zone {
+        case .head:
+            petAnimator.headSquishStartTime = now
+            msg = (customSpeech ?? petAnimator.nextQuip(from: PetAnimatorController.headQuips)) + comboBadge
+        case .belly:
+            petAnimator.jellyBellyStartTime = now
+            petAnimator.pokeStartTime = now
+            msg = (customSpeech ?? petAnimator.nextQuip(from: PetAnimatorController.bellyQuips)) + comboBadge
+        case .butt:
+            petAnimator.landStartTime = now
+            petAnimator.pokeStartTime = now
+            msg = (customSpeech ?? petAnimator.nextQuip(from: PetAnimatorController.buttQuips)) + comboBadge
+        }
+
+        petAnimator.speechText = msg
         petAnimator.onStateChanged?()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.85) { [weak self] in
-            guard let self = self, self.petAnimator.pokeStartTime == now else { return }
+        let stamp = now
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.6) { [weak self] in
+            guard let self = self, abs(self.lastPokeTimestamp - stamp) < 0.01 else { return }
             self.petAnimator.speechText = nil
+        }
+    }
+
+    func triggerSleepyYawn(customSpeech: String? = "呼～撸得本龙好困，打个哈欠…") {
+        let now = Date().timeIntervalSinceReferenceDate
+        petAnimator.sleepyStartTime = now
+        petAnimator.speechText = customSpeech
+        petAnimator.onStateChanged?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, self.petAnimator.sleepyStartTime == now else { return }
+            self.petAnimator.speechText = nil
+        }
+    }
+
+    func triggerAngryTantrum(customSpeech: String? = nil) {
+        let now = Date().timeIntervalSinceReferenceDate
+        petAnimator.angryStartTime = now
+        petAnimator.speechText = customSpeech ?? petAnimator.nextQuip(from: PetAnimatorController.angryQuips)
+        petAnimator.onStateChanged?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, self.petAnimator.angryStartTime == now else { return }
+            self.petAnimator.speechText = nil
+        }
+    }
+
+    func handleScrollRub(deltaY: CGFloat) {
+        let now = Date().timeIntervalSinceReferenceDate
+        petAnimator.rubImpulseTime = now
+        petAnimator.rubPhase += Double(deltaY) * 0.18
+        rubAccumulated += abs(deltaY)
+
+        if rubAccumulated > 155 {
+            rubAccumulated = 0
+            triggerSleepyYawn(customSpeech: "撸太舒服犯困了…打个哈欠")
+            return
+        }
+        if petAnimator.speechText == nil {
+            let quip = petAnimator.nextQuip(from: PetAnimatorController.rubQuips)
+            petAnimator.speechText = quip
+            let stamp = now
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                guard let self = self, abs(self.petAnimator.rubImpulseTime - stamp) < 0.6 || now - self.petAnimator.rubImpulseTime > 1.5 else { return }
+                if PetAnimatorController.rubQuips.contains(self.petAnimator.speechText ?? "") {
+                    self.petAnimator.speechText = nil
+                }
+            }
+        }
+        petAnimator.onStateChanged?()
+    }
+
+    func offerClipboardForOptimizer(_ text: String) {
+        let now = Date().timeIntervalSinceReferenceDate
+        petAnimator.landStartTime = now
+        petAnimator.clipboardOfferText = text
+        petAnimator.onStateChanged?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            guard let self = self, self.petAnimator.clipboardOfferText == text else { return }
+            self.petAnimator.clipboardOfferText = nil
         }
     }
 
@@ -1992,6 +2147,7 @@ final class SkillStore: ObservableObject {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+        lastInternalClipboardCount = pb.changeCount
     }
 
     func showToast(_ msg: String) {
@@ -2046,6 +2202,7 @@ struct PetPoseSample {
     var pose: MascotPose
     var scaleX: CGFloat
     var scaleY: CGFloat
+    var offsetX: CGFloat = 0
     var offsetY: CGFloat
     var rotationDeg: Double
     var shadowScale: CGFloat
@@ -2061,6 +2218,54 @@ enum DisneyPetRig {
         if pet.isDropTargeting {
             let pulse = 1.0 + 0.045 * sin(now * 10.0)
             return PetPoseSample(pose: .offer, scaleX: pulse, scaleY: pulse, offsetY: -5, rotationDeg: 0, shadowScale: 0.92, shadowOpacity: 0.18, isPhysicsActive: true)
+        }
+        // Edge-Peek Leaning Pose when tucked into left or right screen bezel!
+        // Note: spriteLayer is anchored at feet (0.5, 0.0) and rotated by -rotationDeg around Z:
+        // +rotationDeg tilts clockwise (head leans RIGHT, out from left bezel); -rotationDeg tilts counter-clockwise (head leans LEFT, out from right bezel).
+        if pet.edgePeekProgress > 0.02 {
+            let p = pet.edgePeekProgress
+            let tilt: Double = (pet.edgePeekSide == .left) ? Double(18.0 * p) : Double(-18.0 * p)
+            let bob = sin(now * 2.4) * 2.0 * Double(p)
+            return PetPoseSample(pose: .idle, scaleX: 1.0, scaleY: 1.0, offsetY: CGFloat(-bob), rotationDeg: tilt, shadowScale: 1.0 - 0.3 * p, shadowOpacity: Double(0.20 * (1.0 - 0.5 * p)), isPhysicsActive: true)
+        }
+        // Two-finger scroll-wheel "petting/rubbing" cozy sway!
+        let dtRub = now - pet.rubImpulseTime
+        if dtRub >= 0 && dtRub < 0.55 {
+            let env = 1.0 - (dtRub / 0.55)
+            let sway = sin(pet.rubPhase) * 7.5 * env
+            let sy = 1.0 - 0.06 * abs(sin(pet.rubPhase)) * env
+            let sx = 1.0 / sqrt(max(0.86, sy))
+            return PetPoseSample(pose: .laugh, scaleX: sx, scaleY: sy, offsetY: 0, rotationDeg: sway, shadowScale: sx, shadowOpacity: 0.22, isPhysicsActive: true)
+        }
+        // Angry tantrum foot-stomp micro-tremor (active immediately even before loop_angry frames are bundled)
+        let dtAngry = now - pet.angryStartTime
+        if dtAngry >= 0 && dtAngry < 1.6 && MascotSprites.shared.frameCount(for: .angry) == 0 {
+            let stomp = abs(sin(dtAngry * .pi * 6.5)) * exp(-dtAngry * 1.1)
+            let sy = 1.0 + 0.09 * stomp
+            return PetPoseSample(pose: .idle, scaleX: 1.0 / sqrt(sy), scaleY: sy, offsetY: -9.0 * stomp, rotationDeg: sin(dtAngry * 22.0) * 5.0, shadowScale: 1.0, shadowOpacity: 0.22, isPhysicsActive: true)
+        }
+        // Sleepy drowsy sway fallback (active when loop_sleepy frames are not yet bundled)
+        let dtSleepy = now - pet.sleepyStartTime
+        if dtSleepy >= 0 && dtSleepy < 3.6 && MascotSprites.shared.frameCount(for: .sleepy) == 0 {
+            let env = sin(min(1.0, dtSleepy / 3.6) * .pi)
+            let sy = 1.0 + 0.055 * sin(dtSleepy * 2.1) * env
+            let sway = sin(dtSleepy * 1.9) * 5.5 * env
+            return PetPoseSample(pose: .idle, scaleX: 1.0 / sqrt(max(0.88, sy)), scaleY: sy, offsetY: 0, rotationDeg: sway, shadowScale: 1.02, shadowOpacity: 0.20, isPhysicsActive: true)
+        }
+        // Head-pat gentle squish
+        let dtHead = now - pet.headSquishStartTime
+        if dtHead >= 0 && dtHead < 0.45 {
+            let env = exp(-dtHead * 5.5)
+            let sy = 1.0 - 0.13 * cos(dtHead * .pi * 5.0) * env
+            return PetPoseSample(pose: .laugh, scaleX: 1.0 / sqrt(max(0.82, sy)), scaleY: sy, offsetY: 0, rotationDeg: 0, shadowScale: 1.08, shadowOpacity: 0.22, isPhysicsActive: true)
+        }
+        // Belly-poke horizontal jelly ripple
+        let dtBelly = now - pet.jellyBellyStartTime
+        if dtBelly >= 0 && dtBelly < 0.60 {
+            let env = exp(-dtBelly * 4.8)
+            let sx = 1.0 + 0.14 * sin(dtBelly * .pi * 9.0) * env
+            let sy = 1.0 / max(0.84, sx)
+            return PetPoseSample(pose: .idle, scaleX: sx, scaleY: sy, offsetY: 0, rotationDeg: sin(dtBelly * .pi * 6.0) * 3.0 * env, shadowScale: sx, shadowOpacity: 0.21, isPhysicsActive: true)
         }
         let dtCelebrate = now - pet.celebrateStartTime
         if dtCelebrate >= 0 && dtCelebrate < 1.50 && MascotSprites.shared.frameCount(for: .celebrate) == 0 {
@@ -2081,7 +2286,9 @@ enum DisneyPetRig {
                 return PetPoseSample(pose: .idle, scaleX: 1.0 / sqrt(sy), scaleY: sy, offsetY: -5.0 * max(0, damp), rotationDeg: 0, shadowScale: 1.0, shadowOpacity: 0.20, isPhysicsActive: true)
             }
         }
-        return PetPoseSample(pose: .idle, scaleX: 1.0, scaleY: 1.0, offsetY: 0, rotationDeg: 0, shadowScale: 1.0, shadowOpacity: 0.20, isPhysicsActive: false)
+        let hasCursorLean = abs(pet.cursorShiftX) > 0.25 || abs(pet.cursorLeanDeg) > 0.25
+        let perk: CGFloat = hasCursorLean ? 1.015 : 1.0
+        return PetPoseSample(pose: .idle, scaleX: 1.0, scaleY: perk, offsetX: pet.cursorShiftX, offsetY: 0, rotationDeg: pet.cursorLeanDeg, shadowScale: 1.0, shadowOpacity: 0.20, isPhysicsActive: hasCursorLean)
     }
 }
 
@@ -2092,6 +2299,7 @@ final class InteractivePetHostView: NSView {
     private let onRightClick: (NSEvent) -> Void
     var onDragged: (() -> Void)?
     var onFeedText: ((String) -> Void)?
+    var onAcceptClipboardOffer: ((String) -> Void)?
 
     private let shadowLayer = CAGradientLayer()
     private let spriteLayer = CALayer()
@@ -2108,8 +2316,12 @@ final class InteractivePetHostView: NSView {
 
     private var dragStartMouse: NSPoint = .zero
     private var dragStartOrigin: NSPoint = .zero
+    private var lastMousePoint: NSPoint = .zero
     private var lastMouseX: CGFloat = 0
     private var lastMoveTime: TimeInterval = 0
+    private var dragVelocity: NSPoint = .zero
+    private var throwVelocity: NSPoint = .zero
+    private var lastPhysicsTickTime: TimeInterval = 0
     private var shakeDistanceAccum: CGFloat = 0
     private var didDrag: Bool = false
     private var trackingAreaRef: NSTrackingArea?
@@ -2246,11 +2458,24 @@ final class InteractivePetHostView: NSView {
             bubbleContainer.isHidden = true
             return
         }
+        let isActionableOffer = pet.isClipboardOfferActive
+        if isActionableOffer {
+            bubbleContainer.layer?.backgroundColor = NSColor(calibratedRed: 0.086, green: 0.255, blue: 0.478, alpha: 0.96).cgColor
+            bubbleContainer.layer?.borderColor = NSColor(calibratedRed: 0.85, green: 0.68, blue: 0.28, alpha: 0.55).cgColor
+            bubbleLabel.textColor = NSColor.white
+            bubbleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        } else {
+            bubbleContainer.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.95).cgColor
+            bubbleContainer.layer?.borderColor = NSColor(white: 0.0, alpha: 0.08).cgColor
+            bubbleLabel.textColor = NSColor(calibratedRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
+            bubbleLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        }
+
         bubbleLabel.stringValue = text
         bubbleLabel.sizeToFit()
         let padX: CGFloat = 10
         let padY: CGFloat = 4.5
-        let bw = min(bounds.width - 6, bubbleLabel.frame.width + padX * 2)
+        let bw = min(bounds.width - 4, bubbleLabel.frame.width + padX * 2)
         let bh = bubbleLabel.frame.height + padY * 2
         let h = store.petScale.spriteHeight
         let baseY: CGFloat = MascotSprites.shared.hasCustomMascot ? (h + 11) : 54
@@ -2271,12 +2496,67 @@ final class InteractivePetHostView: NSView {
         }
     }
 
+    private func desiredEdgePeekTarget() -> CGFloat {
+        guard pet.edgePeekSide != .none else { return 0.0 }
+        if pet.isHovering || pet.isPanelOpen || pet.isDragging || pet.isDropTargeting || pet.clipboardOfferText != nil {
+            return 0.0
+        }
+        return 1.0
+    }
+
+    func snapOutFromEdgePeekIfNeeded() {
+        guard pet.edgePeekSide != .none, let win = window else { return }
+        let vf = activeVisibleFrame(for: win)
+        let outX: CGFloat = (pet.edgePeekSide == .left) ? (vf.minX + 4) : (vf.maxX - win.frame.width - 4)
+        pet.edgePeekProgress = 0.0
+        win.setFrameOrigin(NSPoint(x: outX, y: win.frame.origin.y))
+        tickFrame(now: Date().timeIntervalSinceReferenceDate)
+    }
+
+    private func activeVisibleFrame(for win: NSWindow) -> NSRect {
+        let center = NSPoint(x: win.frame.midX, y: win.frame.midY)
+        let scr = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(win.frame) })
+            ?? NSScreen.main
+        return scr?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    private func evaluateEdgeDock(for win: NSWindow) {
+        let vf = activeVisibleFrame(for: win)
+        if !store.isPanelOpen && win.frame.minX <= vf.minX + 26 {
+            pet.edgePeekSide = .left
+            UserDefaults.standard.set(vf.minX + 6, forKey: "sf_pill_x")
+            UserDefaults.standard.set(win.frame.origin.y, forKey: "sf_pill_y")
+        } else if !store.isPanelOpen && win.frame.maxX >= vf.maxX - 26 {
+            pet.edgePeekSide = .right
+            UserDefaults.standard.set(vf.maxX - win.frame.width - 6, forKey: "sf_pill_x")
+            UserDefaults.standard.set(win.frame.origin.y, forKey: "sf_pill_y")
+        } else {
+            pet.edgePeekSide = .none
+            pet.edgePeekProgress = 0.0
+            let safeX = min(max(vf.minX + 4, win.frame.origin.x), vf.maxX - win.frame.width - 4)
+            let safeY = min(max(vf.minY + 4, win.frame.origin.y), vf.maxY - win.frame.height - 4)
+            UserDefaults.standard.set(safeX, forKey: "sf_pill_x")
+            UserDefaults.standard.set(safeY, forKey: "sf_pill_y")
+        }
+    }
+
     private func desiredTimerInterval(now: TimeInterval) -> TimeInterval {
         if isPausedForVisibility { return 0 }
+        let isThrowCoasting = !pet.isDragging && hypot(throwVelocity.x, throwVelocity.y) > 12.0
+        let isEdgeSliding = pet.edgePeekSide != .none && abs(desiredEdgePeekTarget() - pet.edgePeekProgress) > 0.006
+        if isThrowCoasting || isEdgeSliding {
+            return 1.0 / 30.0 // Smooth 30fps window physics only during brief ~0.3s-0.9s slide/throw
+        }
         let celebrating = (now - pet.celebrateStartTime) >= 0 && (now - pet.celebrateStartTime) < 4.05
         let poking = (now - pet.pokeStartTime) >= 0 && (now - pet.pokeStartTime) < 4.05
+        let sleepying = (now - pet.sleepyStartTime) >= 0 && (now - pet.sleepyStartTime) < 4.05
+        let angrying = (now - pet.angryStartTime) >= 0 && (now - pet.angryStartTime) < 4.05
+        let rubbing = (now - pet.rubImpulseTime) >= 0 && (now - pet.rubImpulseTime) < 0.58
+        let squishing = ((now - pet.headSquishStartTime) >= 0 && (now - pet.headSquishStartTime) < 0.48)
+            || ((now - pet.jellyBellyStartTime) >= 0 && (now - pet.jellyBellyStartTime) < 0.62)
         let landing = (now - pet.landStartTime) >= 0 && (now - pet.landStartTime) < 0.48
-        if pet.isDragging || pet.isDropTargeting || pet.isHovering || pet.isPanelOpen || celebrating || poking || landing {
+        if pet.isDragging || pet.isDropTargeting || pet.isHovering || pet.isPanelOpen || celebrating || poking || sleepying || angrying || rubbing || squishing || landing {
             return 1.0 / 18.0 // 18fps native Omni clip cadence
         }
         if MascotSprites.shared.loopFrameCount > 0 {
@@ -2311,12 +2591,122 @@ final class InteractivePetHostView: NSView {
         animTimer = timer
     }
 
+    private func stepDesktopMotionPhysics(now: TimeInterval) {
+        let dtRaw = lastPhysicsTickTime > 0 ? (now - lastPhysicsTickTime) : (1.0 / 30.0)
+        let dt = min(max(dtRaw, 0.004), 0.085)
+        lastPhysicsTickTime = now
+
+        guard let win = window else { return }
+
+        // 1. Inertial Throw & Soft Vinyl Screen-Edge Bounce
+        if !pet.isDragging && hypot(throwVelocity.x, throwVelocity.y) > 12.0 {
+            let vf = activeVisibleFrame(for: win)
+            let w = win.frame.width
+            let h = win.frame.height
+            var nx = win.frame.origin.x + throwVelocity.x * CGFloat(dt)
+            var ny = win.frame.origin.y + throwVelocity.y * CGFloat(dt)
+            var bounced = false
+
+            if nx < vf.minX {
+                nx = vf.minX
+                throwVelocity.x = abs(throwVelocity.x) * 0.56
+                bounced = true
+            } else if nx + w > vf.maxX {
+                nx = vf.maxX - w
+                throwVelocity.x = -abs(throwVelocity.x) * 0.56
+                bounced = true
+            }
+            if ny < vf.minY {
+                ny = vf.minY
+                throwVelocity.y = abs(throwVelocity.y) * 0.56
+                bounced = true
+            } else if ny + h > vf.maxY {
+                ny = vf.maxY - h
+                throwVelocity.y = -abs(throwVelocity.y) * 0.56
+                bounced = true
+            }
+
+            if bounced {
+                pet.landStartTime = now
+            }
+
+            let dragFactor = CGFloat(pow(0.055, dt))
+            throwVelocity.x *= dragFactor
+            throwVelocity.y *= dragFactor
+            win.setFrameOrigin(NSPoint(x: nx, y: ny))
+
+            if hypot(throwVelocity.x, throwVelocity.y) <= 12.0 {
+                throwVelocity = .zero
+                evaluateEdgeDock(for: win)
+            }
+        }
+
+        // 2. Screen-Edge Peek Slide (tucks 44% behind left/right bezel leaning head out 18°)
+        if pet.edgePeekSide != .none && !pet.isDragging && hypot(throwVelocity.x, throwVelocity.y) <= 12.0 {
+            let target = desiredEdgePeekTarget()
+            if abs(target - pet.edgePeekProgress) > 0.003 {
+                let alpha = min(1.0, CGFloat(dt * 11.0))
+                pet.edgePeekProgress += (target - pet.edgePeekProgress) * alpha
+                if abs(target - pet.edgePeekProgress) <= 0.004 {
+                    pet.edgePeekProgress = target
+                }
+                let vf = activeVisibleFrame(for: win)
+                let outX: CGFloat = (pet.edgePeekSide == .left) ? (vf.minX - 6) : (vf.maxX - win.frame.width + 6)
+                let tuckDist: CGFloat = win.frame.width * 0.44
+                let newX: CGFloat = (pet.edgePeekSide == .left)
+                    ? (outX - tuckDist * pet.edgePeekProgress)
+                    : (outX + tuckDist * pet.edgePeekProgress)
+                if abs(win.frame.origin.x - newX) > 0.25 {
+                    win.setFrameOrigin(NSPoint(x: newX, y: win.frame.origin.y))
+                }
+                updateBubbleUI()
+            }
+        }
+
+        // 3. Magnetic Near-Field Cursor Gaze & Lean (≤ 220pt)
+        if !pet.isDragging && !pet.isHovering && pet.edgePeekProgress < 0.05 {
+            let m = NSEvent.mouseLocation
+            let wf = win.frame
+            let dx = m.x - wf.midX
+            let dy = m.y - wf.midY
+            let dist = hypot(dx, dy)
+            if dist < 220.0 && dist > 12.0 {
+                let strength = pow(1.0 - (dist / 220.0), 1.35)
+                let normX = max(-1.0, min(1.0, dx / 130.0))
+                let targetShift = normX * 5.2 * strength
+                let targetLean = Double(normX * 6.0 * strength)
+                pet.cursorShiftX = pet.cursorShiftX * 0.70 + targetShift * 0.30
+                pet.cursorLeanDeg = pet.cursorLeanDeg * 0.70 + targetLean * 0.30
+            } else if abs(pet.cursorShiftX) > 0.05 || abs(pet.cursorLeanDeg) > 0.05 {
+                pet.cursorShiftX *= 0.65
+                pet.cursorLeanDeg *= 0.65
+                if abs(pet.cursorShiftX) <= 0.05 { pet.cursorShiftX = 0 }
+                if abs(pet.cursorLeanDeg) <= 0.05 { pet.cursorLeanDeg = 0 }
+            }
+        } else if abs(pet.cursorShiftX) > 0.01 || abs(pet.cursorLeanDeg) > 0.01 {
+            pet.cursorShiftX *= 0.60
+            pet.cursorLeanDeg *= 0.60
+            if abs(pet.cursorShiftX) <= 0.05 { pet.cursorShiftX = 0 }
+            if abs(pet.cursorLeanDeg) <= 0.05 { pet.cursorLeanDeg = 0 }
+        }
+    }
+
     private func tickFrame(now: TimeInterval) {
         guard MascotSprites.shared.hasCustomMascot else { return }
+        stepDesktopMotionPhysics(now: now)
         let sample = DisneyPetRig.evaluate(now: now, pet: pet)
 
         let targetCG: CGImage? = {
-            // 1. Highest priority: S03 Cool Sunglasses Hip-Slap & Finger-Gun Celebration (4.0s)
+            // 1. Highest priority: S05 Grumpy Tantrum Foot-Stomp (5-poke combo, 4.0s)
+            let dtAngry = now - pet.angryStartTime
+            if dtAngry >= 0 && dtAngry < 4.0 {
+                if MascotSprites.shared.frameCount(for: .angry) > 0 {
+                    return MascotSprites.shared.videoFrame(for: .angry, at: dtAngry, fps: 18.0, oneShot: true)
+                } else if MascotSprites.shared.frameCount(for: .poke) > 0 {
+                    return MascotSprites.shared.videoFrame(for: .poke, at: dtAngry, fps: 18.0, oneShot: true)
+                }
+            }
+            // 2. S03 Cool Sunglasses Hip-Slap & Finger-Gun Celebration (4.0s)
             let dtCelebrate = now - pet.celebrateStartTime
             if dtCelebrate >= 0 && dtCelebrate < 4.0 {
                 if MascotSprites.shared.frameCount(for: .celebrate) > 0 {
@@ -2325,23 +2715,31 @@ final class InteractivePetHostView: NSView {
                     return MascotSprites.shared.cgImage(for: .laugh)
                 }
             }
-            // 2. S02 Cheeky Butt-Scratch Caught-in-the-Act -> Cool Hair-Slick Wink (4.0s)
+            // 3. S04 Sleepy Eye-Rub & Big Drowsy Yawn (accumulated scroll-rubbing / late-night doze, 4.0s)
+            let dtSleepy = now - pet.sleepyStartTime
+            if dtSleepy >= 0 && dtSleepy < 4.0 && MascotSprites.shared.frameCount(for: .sleepy) > 0 {
+                return MascotSprites.shared.videoFrame(for: .sleepy, at: dtSleepy, fps: 18.0, oneShot: true)
+            }
+            // 4. S02 Cheeky Butt-Scratch Caught-in-the-Act -> Cool Hair-Slick Wink (4.0s)
             let dtPoke = now - pet.pokeStartTime
             if dtPoke >= 0 && dtPoke < 4.0 && MascotSprites.shared.frameCount(for: .poke) > 0 {
                 return MascotSprites.shared.videoFrame(for: .poke, at: dtPoke, fps: 18.0, oneShot: true)
             }
-            // 3. S01 Mouse Hover Over-the-Shoulder Butt-Rub & Wink Seamless Loop
+            // 5. S01 Mouse Hover Over-the-Shoulder Butt-Rub & Wink Seamless Loop
             if (pet.isHovering || pet.isDropTargeting) && MascotSprites.shared.frameCount(for: .hover) > 0 {
                 return MascotSprites.shared.videoFrame(for: .hover, at: max(0, now - pet.hoverEnterTime), fps: 18.0, oneShot: false)
             }
-            // 4. Spontaneous Desktop Idle Antics: every 36s while panel closed, sneaks in 4s S02 butt-scratch -> slick head!
-            if !pet.isPanelOpen && !pet.isDragging && MascotSprites.shared.frameCount(for: .poke) > 0 {
-                let cyclePos = now.truncatingRemainder(dividingBy: 36.0)
-                if cyclePos >= 28.0 && cyclePos < 32.0 {
+            // 6. Spontaneous Desktop Idle Antics: alternates S02 butt-scratch and S04 sleepy yawn every 36s while panel closed!
+            if !pet.isPanelOpen && !pet.isDragging && pet.edgePeekProgress < 0.25 {
+                let cyclePos = now.truncatingRemainder(dividingBy: 72.0)
+                if cyclePos >= 28.0 && cyclePos < 32.0 && MascotSprites.shared.frameCount(for: .poke) > 0 {
                     return MascotSprites.shared.videoFrame(for: .poke, at: cyclePos - 28.0, fps: 18.0, oneShot: true)
                 }
+                if cyclePos >= 64.0 && cyclePos < 68.0 && MascotSprites.shared.frameCount(for: .sleepy) > 0 {
+                    return MascotSprites.shared.videoFrame(for: .sleepy, at: cyclePos - 64.0, fps: 18.0, oneShot: true)
+                }
             }
-            // 5. Baseline Waving & Belly-Pat Loop
+            // 7. Baseline Waving & Belly-Pat Loop
             if MascotSprites.shared.loopFrameCount > 0 {
                 let speed = pet.isPanelOpen ? 18.0 : 14.0
                 return MascotSprites.shared.videoFrame(for: .idle, at: now, fps: speed, oneShot: false)
@@ -2364,7 +2762,7 @@ final class InteractivePetHostView: NSView {
         }
 
         if sample.isPhysicsActive {
-            spriteLayer.position = CGPoint(x: bounds.midX, y: 6.0 - sample.offsetY)
+            spriteLayer.position = CGPoint(x: bounds.midX + sample.offsetX, y: 6.0 - sample.offsetY)
             var t = CATransform3DIdentity
             if sample.rotationDeg != 0 {
                 t = CATransform3DRotate(t, CGFloat(-sample.rotationDeg * .pi / 180.0), 0, 0, 1)
@@ -2372,12 +2770,14 @@ final class InteractivePetHostView: NSView {
             t = CATransform3DScale(t, sample.scaleX, sample.scaleY, 1.0)
             spriteLayer.transform = t
 
+            shadowLayer.position = CGPoint(x: bounds.midX + sample.offsetX * 0.7, y: 5.0 + shadowLayer.bounds.height * 0.5)
             shadowLayer.opacity = Float(min(1.0, sample.shadowOpacity / 0.24))
             shadowLayer.transform = CATransform3DMakeScale(sample.shadowScale, sample.shadowScale, 1.0)
             lastWasIdentityTransform = false
         } else if !lastWasIdentityTransform {
             spriteLayer.position = CGPoint(x: bounds.midX, y: 6.0)
             spriteLayer.transform = CATransform3DIdentity
+            shadowLayer.position = CGPoint(x: bounds.midX, y: 5.0 + shadowLayer.bounds.height * 0.5)
             shadowLayer.opacity = Float(0.20 / 0.24)
             shadowLayer.transform = CATransform3DIdentity
             lastWasIdentityTransform = true
@@ -2397,6 +2797,23 @@ final class InteractivePetHostView: NSView {
     override func mouseEntered(with event: NSEvent) { pet.isHovering = true }
     override func mouseExited(with event: NSEvent) { pet.isHovering = false }
     override func rightMouseUp(with event: NSEvent) { onRightClick(event) }
+
+    override func scrollWheel(with event: NSEvent) {
+        let dy = event.scrollingDeltaY
+        if abs(dy) > 0.35 {
+            let scaled = event.hasPreciseScrollingDeltas ? dy : (dy * 6.0)
+            store.handleScrollRub(deltaY: scaled)
+        }
+    }
+
+    private func hitBodyZone(for event: NSEvent) -> PetBodyZone {
+        let pt = convert(event.locationInWindow, from: nil)
+        let h = max(44.0, store.petScale.spriteHeight)
+        let relY = (pt.y - 6.0) / h
+        if relY >= 0.68 { return .head }
+        if relY >= 0.34 { return .belly }
+        return .butt
+    }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         if sender.draggingPasteboard.canReadObject(forClasses: [NSString.self], options: nil) {
@@ -2426,8 +2843,11 @@ final class InteractivePetHostView: NSView {
         let loc = NSEvent.mouseLocation
         dragStartMouse = loc
         dragStartOrigin = window?.frame.origin ?? .zero
+        lastMousePoint = loc
         lastMouseX = loc.x
         lastMoveTime = Date().timeIntervalSinceReferenceDate
+        dragVelocity = .zero
+        throwVelocity = .zero
         shakeDistanceAccum = 0
         didDrag = false
     }
@@ -2438,16 +2858,24 @@ final class InteractivePetHostView: NSView {
         let dy = cur.y - dragStartMouse.y
         if hypot(dx, dy) > 4.0 && !didDrag {
             didDrag = true
+            pet.edgePeekSide = .none
+            pet.edgePeekProgress = 0.0
             pet.isDragging = true
         }
         if didDrag, let win = window {
             let now = Date().timeIntervalSinceReferenceDate
-            let dt = max(0.008, now - lastMoveTime)
+            let dt = max(0.006, now - lastMoveTime)
             let stepX = abs(cur.x - lastMouseX)
             shakeDistanceAccum += stepX
-            let vx = (cur.x - lastMouseX) / CGFloat(dt)
+            let vx = (cur.x - lastMousePoint.x) / CGFloat(dt)
+            let vy = (cur.y - lastMousePoint.y) / CGFloat(dt)
+            dragVelocity = NSPoint(
+                x: dragVelocity.x * 0.45 + vx * 0.55,
+                y: dragVelocity.y * 0.45 + vy * 0.55
+            )
             let targetTilt = Double(min(max(-vx * 0.020, -16.0), 16.0))
             pet.dragTiltDegrees = pet.dragTiltDegrees * 0.65 + targetTilt * 0.35
+            lastMousePoint = cur
             lastMouseX = cur.x
             lastMoveTime = now
             win.setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy))
@@ -2457,26 +2885,58 @@ final class InteractivePetHostView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let now = Date().timeIntervalSinceReferenceDate
         if didDrag {
             pet.dragTiltDegrees = 0
-            pet.landStartTime = Date().timeIntervalSinceReferenceDate
+            pet.landStartTime = now
             pet.isDragging = false
             onDragged?()
-            if shakeDistanceAccum > 420 {
-                store.triggerSassyPoke(customSpeech: "别晃了，圆屁股快散架了！")
+
+            // Only launch inertial throw if cursor was actively flicking right before release (< 0.09s)
+            if now - lastMoveTime > 0.09 {
+                dragVelocity = .zero
             }
-            if let frame = window?.frame {
-                UserDefaults.standard.set(frame.origin.x, forKey: "sf_pill_x")
-                UserDefaults.standard.set(frame.origin.y, forKey: "sf_pill_y")
+            let flickSpeed = hypot(dragVelocity.x, dragVelocity.y)
+
+            if shakeDistanceAccum > 420 && flickSpeed < 360 {
+                store.triggerSassyPoke(zone: .butt, customSpeech: "别晃了，圆屁股快散架了！")
             }
-        } else if event.modifierFlags.contains(.option) || event.clickCount >= 2 {
-            // Option-click or double-poke triggers S02 Cheeky Butt-Scratch -> Cool Hair-Slick Wink without closing panel!
-            store.triggerSassyPoke()
+
+            if flickSpeed > 260 && !store.isPanelOpen {
+                let capScale = min(1.0, 2200.0 / flickSpeed)
+                throwVelocity = NSPoint(x: dragVelocity.x * capScale, y: dragVelocity.y * capScale)
+                lastPhysicsTickTime = now
+                pet.speechText = "芜湖～起飞弹跳咯！"
+                let launchStamp = now
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self = self, self.pet.speechText == "芜湖～起飞弹跳咯！", now == launchStamp else { return }
+                    self.pet.speechText = nil
+                }
+                rescheduleTimerIfNeeded(forceImmediateTick: true)
+            } else if let win = window {
+                evaluateEdgeDock(for: win)
+            }
         } else {
-            if store.isPanelOpen {
-                store.triggerSassyPoke()
+            // 1. Check clickable Clipboard Offer Pill first!
+            let ptInSelf = convert(event.locationInWindow, from: nil)
+            if !bubbleContainer.isHidden && pet.isClipboardOfferActive && bubbleContainer.frame.insetBy(dx: -6, dy: -6).contains(ptInSelf) {
+                if let offered = pet.clipboardOfferText {
+                    pet.clipboardOfferText = nil
+                    onAcceptClipboardOffer?(offered)
+                    return
+                }
             }
-            onTap()
+
+            let zone = hitBodyZone(for: event)
+            if event.modifierFlags.contains(.option) || event.clickCount >= 2 {
+                // Option-click or double-poke triggers zone-aware reaction (head / belly / butt) + 5-hit angry combo!
+                store.triggerSassyPoke(zone: zone)
+            } else {
+                if store.isPanelOpen {
+                    store.triggerSassyPoke(zone: zone)
+                }
+                onTap()
+            }
         }
     }
 }
@@ -4189,6 +4649,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var petHostView: InteractivePetHostView?
     let hotkeyManager = GlobalHotkeyManager()
     var globalClickMonitor: Any?
+    private var clipboardWatchTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private var isSyncingWindowMove: Bool = false
     private var isDockedLeftOfPet: Bool = true
@@ -4203,6 +4664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupHotkeys()
         setupOutsideClickMonitor()
         setupQuickLookBindings()
+        setupClipboardWatcher()
 
         store.onRequestClosePanel = { [weak self] in self?.hidePickerPanel() }
         store.onPetVisibilityChanged = { [weak self] visible in
@@ -4291,7 +4753,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "逗一下奶龙 · 摸臀耍帅", action: #selector(pokeMascotFromMenu), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "墨镜大佬 · 拍臀比枪秀", action: #selector(celebrateMascotFromMenu), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "犯困揉眼 · 打个大哈欠", action: #selector(sleepyMascotFromMenu), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "气鼓鼓暴走 · 叉腰跺脚", action: #selector(angryMascotFromMenu), keyEquivalent: ""))
         menu.addItem(.separator())
+        let clipSenseItem = NSMenuItem(title: "剪贴板灵光搭话 (复制口语自动弹窗)", action: #selector(toggleClipSenseFromMenu), keyEquivalent: "")
+        clipSenseItem.state = store.clipboardSenseEnabled ? .on : .off
+        menu.addItem(clipSenseItem)
         menu.addItem(NSMenuItem(title: store.showFloatingPet ? "隐藏桌面悬浮组件" : "显示桌面悬浮组件", action: #selector(togglePetFromMenu), keyEquivalent: ""))
         let sizeMenu = NSMenu()
         for sc in PetScalePreset.allCases {
@@ -4325,6 +4792,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func syncFromMenu() { store.syncAllGitHubRepos() }
     @objc private func pokeMascotFromMenu() { store.triggerSassyPoke() }
     @objc private func celebrateMascotFromMenu() { store.triggerCelebration(speech: "墨镜一戴，Prompt 我最帅") }
+    @objc private func sleepyMascotFromMenu() { store.triggerSleepyYawn() }
+    @objc private func angryMascotFromMenu() { store.triggerAngryTantrum() }
+    @objc private func toggleClipSenseFromMenu() { store.clipboardSenseEnabled.toggle() }
     @objc private func togglePetFromMenu() { store.showFloatingPet.toggle() }
     @objc private func quitApp() { NSApp.terminate(nil) }
     @objc private func selectPetScale(_ sender: NSMenuItem) {
@@ -4485,6 +4955,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.showPickerPanel(anchorToPet: true)
             self.store.triggerCelebration(speech: "收到投喂！精修中…")
         }
+        hostView.onAcceptClipboardOffer = { [weak self] copiedText in
+            guard let self = self else { return }
+            self.store.promptRawInput = copiedText
+            self.store.switchMode(.optimizer)
+            self.showPickerPanel(anchorToPet: true)
+            self.store.triggerCelebration(speech: "秒接活！正在精修…")
+        }
         hostView.autoresizingMask = [.width, .height]
         panel.contentView = hostView
         self.petHostView = hostView
@@ -4498,6 +4975,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.togglePickerPanel(anchorToPet: self.store.showFloatingPet)
         }
         hotkeyManager.register(preset: store.hotkeyPreset)
+    }
+
+    static func isNaturalLanguageClipboardCandidate(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 10 && s.count <= 600 else { return false }
+        let blockedPrefixes = ["/", "~", "http://", "https://", "git@", "sk-", "ghp_", "{", "[", "<", "export ", "cd ", "python", "$"]
+        for p in blockedPrefixes where s.lowercased().hasPrefix(p) { return false }
+        if s.contains("【执行约束】") || s.contains("SELF_TEST_OK") { return false }
+        let cjkCount = s.unicodeScalars.filter { (0x4E00...0x9FFF).contains($0.value) }.count
+        if cjkCount >= 4 { return true }
+        let words = s.split(whereSeparator: { $0.isWhitespace })
+        return words.count >= 4
+    }
+
+    private func setupClipboardWatcher() {
+        store.lastInternalClipboardCount = NSPasteboard.general.changeCount
+        let timer = Timer(timeInterval: 1.2, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let pb = NSPasteboard.general
+            let current = pb.changeCount
+            guard current != self.store.lastInternalClipboardCount else { return }
+            self.store.lastInternalClipboardCount = current
+            guard self.store.clipboardSenseEnabled,
+                  self.store.showFloatingPet,
+                  !self.store.isPanelOpen,
+                  let text = pb.string(forType: .string),
+                  Self.isNaturalLanguageClipboardCandidate(text) else { return }
+            self.store.offerClipboardForOptimizer(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        timer.tolerance = 0.35
+        RunLoop.main.add(timer, forMode: .common)
+        clipboardWatchTimer = timer
     }
 
     private func setupOutsideClickMonitor() {
@@ -4516,6 +5025,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showPickerPanel(anchorToPet: Bool = true) {
+        if anchorToPet {
+            petHostView?.snapOutFromEdgePeekIfNeeded()
+        }
         positionPickerPanel(anchorToPet: anchorToPet)
         store.isPanelOpen = true
         pickerPanel.makeKeyAndOrderFront(nil)
@@ -4820,6 +5332,44 @@ if CommandLine.arguments.contains("--self-test") {
                 exit(1)
             }
             print("FOLLOW_TEST_ALL_PASSED")
+        }
+    }
+    if CommandLine.arguments.contains("--test-interactions") {
+        MainActor.assumeIsolated {
+            let store = SkillStore()
+            let now = Date().timeIntervalSinceReferenceDate
+
+            // 1. Test 3-zone poke & 5-hit angry combo
+            store.triggerSassyPoke(zone: .head)
+            let headActive = (Date().timeIntervalSinceReferenceDate - store.petAnimator.headSquishStartTime) < 0.2
+            store.triggerSassyPoke(zone: .belly)
+            let bellyActive = (Date().timeIntervalSinceReferenceDate - store.petAnimator.jellyBellyStartTime) < 0.2
+            store.triggerSassyPoke(zone: .butt)
+            store.triggerSassyPoke(zone: .butt)
+            store.triggerSassyPoke(zone: .butt) // 5th poke within 2.5s -> angry tantrum!
+            let angryTriggered = (Date().timeIntervalSinceReferenceDate - store.petAnimator.angryStartTime) < 0.2
+
+            // 2. Test scroll-wheel rubbing -> sleepy yawn after >155pt rub
+            store.handleScrollRub(deltaY: 90)
+            store.handleScrollRub(deltaY: 80)
+            let sleepyTriggered = (Date().timeIntervalSinceReferenceDate - store.petAnimator.sleepyStartTime) < 0.2
+
+            // 3. Test Edge-Peek pose orientation & Clipboard Natural Language Offer
+            store.petAnimator.edgePeekSide = .left
+            store.petAnimator.edgePeekProgress = 1.0
+            let leftSample = DisneyPetRig.evaluate(now: now + 10, pet: store.petAnimator)
+            let natOK = AppDelegate.isNaturalLanguageClipboardCandidate("帮我把这个页面的按钮动效改得像苹果原生一样丝滑，不要乱改其他地方")
+            let urlRejected = !AppDelegate.isNaturalLanguageClipboardCandidate("https://github.com/0xBennie/skill-manager-prompt-helper")
+            store.offerClipboardForOptimizer("测试剪贴板接活")
+            let bubbleOK = (store.petAnimator.activeBubbleText == "✦ 点我转高精 Prompt")
+
+            print("INTERACTION_TEST head=\(headActive) belly=\(bellyActive) angryCombo5=\(angryTriggered) scrollSleepy=\(sleepyTriggered) leftEdgeTilt=\(leftSample.rotationDeg) natFilter=\(natOK && urlRejected) offerBubble=\(bubbleOK)")
+            guard headActive, bellyActive, angryTriggered, sleepyTriggered,
+                  leftSample.rotationDeg > 15.0, natOK, urlRejected, bubbleOK else {
+                print("INTERACTION_TEST_FAILED")
+                exit(1)
+            }
+            print("INTERACTION_TEST_ALL_PASSED")
         }
     }
     exit(0)

@@ -13,7 +13,7 @@ mkdir -p "${APP_BUNDLE}/Contents/Resources"
 
 if [ -d "${SCRIPT_DIR}/assets/mascot" ]; then
     cp -f "${SCRIPT_DIR}/assets/mascot/"*.png "${APP_BUNDLE}/Contents/Resources/" 2>/dev/null || true
-    for sub in loop loop_hover loop_poke loop_celebrate; do
+    for sub in loop loop_hover loop_poke loop_celebrate loop_sleepy loop_angry; do
         if [ -d "${SCRIPT_DIR}/assets/mascot/${sub}" ]; then
             mkdir -p "${APP_BUNDLE}/Contents/Resources/${sub}"
             cp -f "${SCRIPT_DIR}/assets/mascot/${sub}/"*.png "${APP_BUNDLE}/Contents/Resources/${sub}/" 2>/dev/null || true
