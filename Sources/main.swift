@@ -252,6 +252,8 @@ struct CompiledPromptDraft {
     let guards: [String]
     let prompt: String
 
+    var wasReoptimizedIdempotently: Bool = false
+
     static let empty = CompiledPromptDraft(
         resolvedScene: .daily,
         polarity: .create,
@@ -259,7 +261,8 @@ struct CompiledPromptDraft {
         matchedSkills: [],
         activeSkills: [],
         guards: [],
-        prompt: ""
+        prompt: "",
+        wasReoptimizedIdempotently: false
     )
 }
 
@@ -925,8 +928,216 @@ final class PromptOptimizerService {
         return ""
     }
 
-    func normalizeAndExpand(_ raw: String) -> (cleaned: String, expandedHints: [String]) {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static let generatedLeadMarkers: [String] = [
+        "请先取证复现并定位根因（禁止盲打补丁），彻底解决以下问题并完成实测验证：",
+        "请保持只读（不擅自建工程或触发付费生成），基于最新核实证据完成以下调研与结构化拆解：",
+        "请按原片微创保真原则（锁定已确认角色/场景与其余镜头不动），使用 Seedream 5.0 Pro 首帧确认 + HappyWan 完成以下局部镜头修改：",
+        "请严格执行原片微创保真（100% 锁定已成立时间轴、影调与未点名段落），仅针对以下目标做增量精修：",
+        "请在严格保留现有正常功能、数据结构与视觉上下文不动的前提下，精准完成以下局部优化：",
+        "请针对以下目标做第一性原理推演，直接给出首推决策方案与可执行路径：",
+        "请遵循现有工程架构与 Apple 第一性原理设计标准，实现并验证以下功能：",
+        "请围绕以下主题做基于最新真实证据的深度调研与拆解：",
+        "请按真人一线实操语感完成以下内容撰写（剔除一切 AI 套话与八股腔）：",
+        "请按零盲盒两步确认标准，规划并制作以下产品发布/动效视频：",
+        "请按导演分镜流程，采用 Seedream 5.0 Pro（首帧）+ HappyWan（视频生成）双模管线完成",
+        "请按商业级后期与声画同步标准，执行以下剪辑与音频制作任务：",
+        "请按克制编辑感视觉标准，使用 Seedream 5.0 Pro 设计并生成以下高精图像资产：",
+        "请针对以下问题做结构化推演并直接给出可执行方案：",
+        "请在保留现有正常功能与上下文的前提下，完成以下开发/优化任务：",
+        "请规划并制作以下产品发布/动效视频任务：",
+        "请按专业导演分镜与关键帧确认流程，设计并执行以下 AI 视频镜头：",
+        "请在严格保护已确认素材与段落的前提下，完成以下后期剪辑/声音处理："
+    ]
+
+    private static let llmBoilerplateParagraphPrefixes: [String] = [
+        "请先交付镜头表",
+        "首帧美术与光线要去 AI 味",
+        "首帧与光线去 AI 味",
+        "等首帧确认后，再写 HappyWan",
+        "首帧确认后，再提交 HappyWan",
+        "交付前必须预留至少 0.5s",
+        "回片验收：",
+        "严格去 AI 味：",
+        "正式动工前，如果",
+        "正式动工或扣费前",
+        "正式生成或写全量代码前",
+        "交付前请对照上述要求自检"
+    ]
+
+    /// Detects whether a string is already a structured/polished output from PromptOptimizerService (preventing recursive bloat & clipboard false-triggers)
+    func isLikelyAlreadyOptimized(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        if s.contains("执行约束与验收边界：") || s.contains("具体要求与边界：") || s.contains("【执行约束】") {
+            return true
+        }
+        if s.contains("【Stage 1 · Seedream") || s.contains("【Seedream 5.0 Pro 高精生图稿") {
+            return true
+        }
+        if Self.generatedLeadMarkers.contains(where: { s.contains($0) }) {
+            return true
+        }
+        let firstLine = s.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces) ?? ""
+        if (firstLine.hasPrefix("/") || firstLine.hasPrefix("$")) && s.count > 120 {
+            return true
+        }
+        let boilerHits = Self.llmBoilerplateParagraphPrefixes.filter { s.contains($0) }.count
+        return boilerHits >= 2
+    }
+
+    /// Unwraps a previously optimized prompt (from history, local template, or multi-paragraph LLM output) back to its clean core user intent (+ any newly typed delta) so re-pasting is strictly idempotent: f(f(x)) == f(x)!
+    func unwrapOptimizedEnvelope(_ raw: String, history: [PromptHistoryEntry] = []) -> (coreIntent: String, wasAlreadyOptimized: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", false) }
+
+        // 1. Exact or delta match against recent Prompt History (recovers exact original spoken rawInput even for freeform LLM rewrites!)
+        for item in history {
+            let fp = item.finalPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !fp.isEmpty else { continue }
+            if trimmed == fp {
+                return (item.rawInput, true)
+            }
+            if trimmed.hasPrefix(fp) {
+                let delta = String(trimmed.dropFirst(fp.count)).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。；;")))
+                return delta.isEmpty ? (item.rawInput, true) : ("\(item.rawInput)，\(delta)", true)
+            }
+            if trimmed.hasSuffix(fp) {
+                let delta = String(trimmed.dropLast(fp.count)).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。；;")))
+                return delta.isEmpty ? (item.rawInput, true) : ("\(item.rawInput)，\(delta)", true)
+            }
+        }
+
+        guard isLikelyAlreadyOptimized(trimmed) else {
+            return (trimmed, false)
+        }
+
+        // 2. Direct Model Draft envelope (`【Stage 1 · Seedream...】` or `【Seedream 5.0 Pro 高精生图稿...】`)
+        if trimmed.contains("【Stage 1 · Seedream") || trimmed.contains("【Seedream 5.0 Pro 高精生图稿") {
+            let lines = trimmed.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+            var extractedCore = ""
+            var userExtras: [String] = []
+            for line in lines where !line.isEmpty {
+                if line.hasPrefix("画面与起动蓄势：") {
+                    var body = String(line.dropFirst("画面与起动蓄势：".count))
+                    if let cut = body.range(of: "。锁定动作") ?? body.range(of: "。") {
+                        body = String(body[..<cut.lowerBound])
+                    }
+                    extractedCore = body.trimmingCharacters(in: .whitespaces)
+                } else if line.hasPrefix("主体与构图：") {
+                    var body = String(line.dropFirst("主体与构图：".count))
+                    if let cut = body.range(of: "；采用 9 槽位") ?? body.range(of: "；") {
+                        body = String(body[..<cut.lowerBound])
+                    }
+                    extractedCore = body.trimmingCharacters(in: .whitespaces)
+                } else if !line.hasPrefix("【") && !line.hasPrefix("电影光学") && !line.hasPrefix("光影与材质")
+                            && !line.hasPrefix("版式文字") && !line.hasPrefix("去 AI 味") && !line.hasPrefix("风格强化")
+                            && !line.hasPrefix("@Image ") && !line.hasPrefix("顺时动作因果链") && !line.hasPrefix("- 0.0")
+                            && !line.hasPrefix("- 1.5") && !line.hasPrefix("- 3.5") && !line.hasPrefix("运镜与保真")
+                            && !line.hasPrefix("附加质感约束") {
+                    userExtras.append(line)
+                }
+            }
+            if !extractedCore.isEmpty {
+                let merged = ([extractedCore] + userExtras).joined(separator: "，")
+                return (merged, true)
+            }
+        }
+
+        // 3. Agent Contract / LLM Multi-Paragraph Envelope
+        var working = trimmed
+
+        // 3a. Strip leading `/skill-a /skill-b` or `$skill-a` or `请按 [skill] 技能执行：` prefix tokens
+        while true {
+            let ws = working.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ws.hasPrefix("/") || ws.hasPrefix("$") {
+                let firstTokenEnd = ws.firstIndex(where: { $0.isWhitespace }) ?? ws.endIndex
+                let token = String(ws[..<firstTokenEnd])
+                let slug = String(token.dropFirst())
+                let isSlug = !slug.isEmpty && slug.unicodeScalars.allSatisfy {
+                    CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_"
+                }
+                if isSlug {
+                    working = String(ws[firstTokenEnd...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+            }
+            if let r = ws.range(of: #"^请(组合使用|按)\s*\[[^\]]+\]\s*技能执行："#, options: .regularExpression) {
+                working = String(ws[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            break
+        }
+
+        // 3b. Cut off structured specification section (`执行约束与验收边界：` / `具体要求与边界：` / `【执行约束】`), preserving only unnumbered user addenda at the bottom
+        var trailingUserAddenda: [String] = []
+        for divider in ["执行约束与验收边界：", "具体要求与边界：", "【执行约束】"] {
+            if let range = working.range(of: divider) {
+                let tail = String(working[range.upperBound...])
+                working = String(working[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                for rawLine in tail.components(separatedBy: .newlines) {
+                    let ln = rawLine.trimmingCharacters(in: .whitespaces)
+                    guard !ln.isEmpty else { continue }
+                    let isNumberedRule = ln.range(of: #"^(\d+[\.\、\)]|[-•])\s*"#, options: .regularExpression) != nil
+                    let isClosingBoiler = Self.llmBoilerplateParagraphPrefixes.contains(where: { ln.hasPrefix($0) })
+                    if !isNumberedRule && !isClosingBoiler {
+                        trailingUserAddenda.append(ln)
+                    }
+                }
+                break
+            }
+        }
+
+        // 3c. Filter out multi-paragraph LLM boilerplate blocks if this was an LLM-polished output without a literal `执行约束` divider
+        let paragraphs = working
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var keptParagraphs: [String] = []
+        for (idx, para) in paragraphs.enumerated() {
+            if idx > 0 && Self.llmBoilerplateParagraphPrefixes.contains(where: { para.hasPrefix($0) }) {
+                continue
+            }
+            if idx > 0 && para.range(of: #"^\d+[\.\、]\s+"#, options: .regularExpression) != nil {
+                continue
+            }
+            keptParagraphs.append(para)
+        }
+        working = keptParagraphs.joined(separator: "，")
+
+        // 3d. Strip our generated imperative lead wrapper (`请按...完成以下...：` -> pure core intent)
+        for marker in Self.generatedLeadMarkers {
+            if let r = working.range(of: marker) {
+                var after = String(working[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+                // Handle LLM variant like "请按导演分镜流程，采用 Seedream 5.0 Pro（首帧）+ HappyWan（视频生成）双模管线完成一个 5 秒潮玩风镜头：..."
+                if after.hasPrefix("以下") {
+                    if let colon = after.firstIndex(of: "：") {
+                        after = String(after[after.index(after.startIndex, offsetBy: 1)...])
+                        if let c2 = after.firstIndex(of: "：") {
+                            after = String(after[after.index(after: c2)...])
+                        } else {
+                            _ = colon
+                        }
+                    }
+                }
+                working = after
+                break
+            }
+        }
+        // Also strip LLM's "先只出首帧，不要直接开视频；首帧必须让人一眼看出..." tail sentence inside paragraph 1 if present
+        if let boilerTail = working.range(of: "。先只出首帧，不要直接开视频") ?? working.range(of: "；首帧必须让人一眼看出") {
+            working = String(working[..<boilerTail.lowerBound])
+        }
+
+        working = working.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。；;")))
+        if !trailingUserAddenda.isEmpty {
+            working = ([working] + trailingUserAddenda).filter { !$0.isEmpty }.joined(separator: "，")
+        }
+        return (working.isEmpty ? trimmed : working, true)
+    }
+
+    func normalizeAndExpand(_ raw: String, history: [PromptHistoryEntry] = []) -> (cleaned: String, expandedHints: [String], wasAlreadyOptimized: Bool) {
+        let unwrapped = unwrapOptimizedEnvelope(raw, history: history)
+        var text = unwrapped.coreIntent.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var corrections = Self.defaultVoiceCorrections
         if let customCorr = LocalConfigManager.shared.promptProfile.voice_corrections {
@@ -965,7 +1176,7 @@ final class PromptOptimizerService {
                 seenTriggers.insert(key)
             }
         }
-        return (text, Array(hints.prefix(3)))
+        return (text, Array(hints.prefix(3)), unwrapped.wasAlreadyOptimized)
     }
 
     func detectScene(for text: String) -> PromptScene {
@@ -1282,11 +1493,12 @@ final class PromptOptimizerService {
         outputStyle: PromptOutputStyle = .agentContract,
         chips: Set<PromptModifierChip>,
         excludedSkillIDs: Set<String> = [],
+        history: [PromptHistoryEntry] = [],
         format: TriggerFormat,
         allSkills: [SkillItem],
         skillsByID: [String: SkillItem]? = nil
     ) -> CompiledPromptDraft {
-        let (cleaned, expandedHints) = normalizeAndExpand(rawInput)
+        let (cleaned, expandedHints, wasAlreadyOptimized) = normalizeAndExpand(rawInput, history: history)
         let scene = (selectedScene == .auto) ? detectScene(for: cleaned) : selectedScene
         let polarity = detectPolarity(for: cleaned, scene: scene, chips: chips)
         guard !cleaned.isEmpty else {
@@ -1297,7 +1509,8 @@ final class PromptOptimizerService {
                 matchedSkills: [],
                 activeSkills: [],
                 guards: [],
-                prompt: ""
+                prompt: "",
+                wasReoptimizedIdempotently: false
             )
         }
 
@@ -1307,14 +1520,17 @@ final class PromptOptimizerService {
 
         if outputStyle == .modelDirect && (scene == .aigc || scene == .image || scene == .launch) {
             let direct = buildModelDirectDraft(cleaned: cleaned, scene: scene, expandedHints: expandedHints, chips: chips)
+            var g = direct.guards
+            if wasAlreadyOptimized { g.insert("幂等防膨胀", at: 0) }
             return CompiledPromptDraft(
                 resolvedScene: scene,
                 polarity: polarity,
                 outputStyle: outputStyle,
                 matchedSkills: matched,
                 activeSkills: activeSkills,
-                guards: direct.guards,
-                prompt: direct.prompt
+                guards: g,
+                prompt: direct.prompt,
+                wasReoptimizedIdempotently: wasAlreadyOptimized
             )
         }
 
@@ -1423,6 +1639,10 @@ final class PromptOptimizerService {
             outLines.append("\(i + 1). \(trimmedSp)。")
         }
 
+        if wasAlreadyOptimized {
+            guards.insert("幂等防膨胀", at: 0)
+        }
+
         return CompiledPromptDraft(
             resolvedScene: scene,
             polarity: polarity,
@@ -1430,15 +1650,17 @@ final class PromptOptimizerService {
             matchedSkills: matched,
             activeSkills: activeSkills,
             guards: guards,
-            prompt: outLines.joined(separator: "\n")
+            prompt: outLines.joined(separator: "\n"),
+            wasReoptimizedIdempotently: wasAlreadyOptimized
         )
     }
 
-    /// Skill-Driven LLM Rewriter v2.0: preserves voice corrections, polarity, chips, output style (Agent vs Seedream+HappyWan direct), and matched skills!
+    /// Skill-Driven LLM Rewriter v2.1: preserves voice corrections, polarity, chips, output style, AND enforces strict idempotent anti-bloat ceiling!
     func deepPolishWithLLM(
         rawInput: String,
         draft: CompiledPromptDraft,
         chips: Set<PromptModifierChip>,
+        history: [PromptHistoryEntry] = [],
         skillPrefix: String,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
@@ -1450,7 +1672,10 @@ final class PromptOptimizerService {
                 return
             }
 
-            let (cleanedInput, expandedHints) = self.normalizeAndExpand(rawInput)
+            let (cleanedInput, expandedHints, wasAlreadyOptimized) = self.normalizeAndExpand(rawInput, history: history)
+            let antiBloatRule = wasAlreadyOptimized
+                ? "\n【防递归膨胀最高红线】：检测到用户粘入的是已经润色/结构化过的 Prompt！已为你剥离旧外壳还原出纯粹核心意图。严禁叠床架屋再套多层导语或扩写长篇大论！必须收敛去重，全文总字数严格控制在 150–260 字以内（绝不允许比原输入更长）！"
+                : "\n【篇幅密度铁律】：保持高信息密度，全文总字数严格控制在 140–280 字以内，绝不把一句简单需求水成冗长多段八股文。"
 
             var domainSkillContext = ""
             for sk in draft.activeSkills {
@@ -1495,6 +1720,7 @@ final class PromptOptimizerService {
 
             【本次输出形态与硬约束】
             \(outputModeInstruction)
+            \(antiBloatRule)
             """
 
             let model = LocalConfigManager.shared.appConfig.deep_polish_model ?? "gpt-5.4-mini"
@@ -2107,7 +2333,12 @@ final class SkillStore: ObservableObject {
             return false
         }
         if panelMode == .optimizer {
-            if replaceAll || promptRawInput.isEmpty {
+            let trimmedCur = promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let shouldReplace = replaceAll
+                || trimmedCur.isEmpty
+                || PromptOptimizerService.shared.isLikelyAlreadyOptimized(clip)
+                || (!trimmedCur.isEmpty && clip.contains(trimmedCur))
+            if shouldReplace {
                 promptRawInput = clip
             } else {
                 let sep = promptRawInput.hasSuffix("\n") || promptRawInput.hasSuffix(" ") ? "" : " "
@@ -2142,6 +2373,7 @@ final class SkillStore: ObservableObject {
             outputStyle: promptOutputStyle,
             chips: promptChips,
             excludedSkillIDs: excludedOptimizerSkillIDs,
+            history: promptHistory,
             format: triggerFormat,
             allSkills: allSkills,
             skillsByID: skillsByID
@@ -2158,7 +2390,8 @@ final class SkillStore: ObservableObject {
                 matchedSkills: base.matchedSkills,
                 activeSkills: base.activeSkills,
                 guards: base.guards,
-                prompt: polished
+                prompt: polished,
+                wasReoptimizedIdempotently: base.wasReoptimizedIdempotently
             )
         }
         return base
@@ -2211,6 +2444,15 @@ final class SkillStore: ObservableObject {
         polishDebounceWork?.cancel()
         let trimmed = promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard autoAIPolishEnabled, trimmed.count >= 4, LocalConfigManager.shared.resolveOpenAIKey() != nil else { return }
+        // Exact Fixed-Point Fast Path: if user pasted an exact previously-copied finalPrompt without edits, return it verbatim with 0 bloat & 0 API tokens!
+        if promptChips.isEmpty,
+           let exactHit = promptHistory.first(where: {
+               $0.styleRaw == promptOutputStyle.rawValue &&
+               $0.finalPrompt.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+           }) {
+            aiPolishedPrompt = exactHit.finalPrompt
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             self?.runDeepPolish(silent: true)
         }
@@ -2229,11 +2471,13 @@ final class SkillStore: ObservableObject {
         let snapshotStyle = promptOutputStyle
         let snapshotChips = promptChips
         let snapshotExcluded = excludedOptimizerSkillIDs
+        let snapshotHistory = promptHistory
         isPolishingPrompt = true
         PromptOptimizerService.shared.deepPolishWithLLM(
             rawInput: raw,
             draft: local,
             chips: snapshotChips,
+            history: snapshotHistory,
             skillPrefix: prefix
         ) { [weak self] res in
             guard let self = self else { return }
@@ -5484,7 +5728,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard s.count >= 10 && s.count <= 600 else { return false }
         let blockedPrefixes = ["/", "~", "http://", "https://", "git@", "sk-", "ghp_", "{", "[", "<", "export ", "cd ", "python", "$"]
         for p in blockedPrefixes where s.lowercased().hasPrefix(p) { return false }
-        if s.contains("【执行约束】") || s.contains("SELF_TEST_OK") { return false }
+        if s.contains("【执行约束】") || s.contains("SELF_TEST_OK") || PromptOptimizerService.shared.isLikelyAlreadyOptimized(s) {
+            return false
+        }
         let cjkCount = s.unicodeScalars.filter { (0x4E00...0x9FFF).contains($0.value) }.count
         if cjkCount >= 4 { return true }
         let words = s.split(whereSeparator: { $0.isWhitespace })
@@ -5714,6 +5960,64 @@ if CommandLine.arguments.contains("--self-test") {
               launchRes.prompt.contains("style_lookbook.py"),
               launchRes.prompt.contains("清爽浅白底/毛玻璃 2D") else {
             print("OPTIMIZER_V2_ASSERTION_FAILED")
+            exit(1)
+        }
+
+        // Recursive Re-Entry Idempotence Test: f(f(x)) == f(x) and f(f(f(x))) == f(x) (ZERO prompt inflation!)
+        let p1Agent = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: "用seed dream和happy wan做个5秒角色挥手镜头",
+            selectedScene: .auto,
+            outputStyle: .agentContract,
+            chips: [],
+            format: .slash,
+            allSkills: skills
+        )
+        let p2Agent = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: p1Agent.prompt,
+            selectedScene: .auto,
+            outputStyle: .agentContract,
+            chips: [],
+            format: .slash,
+            allSkills: skills
+        )
+        let p3Agent = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: p2Agent.prompt,
+            selectedScene: .auto,
+            outputStyle: .agentContract,
+            chips: [],
+            format: .slash,
+            allSkills: skills
+        )
+
+        let p2Direct = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: aigcDirect.prompt,
+            selectedScene: .auto,
+            outputStyle: .modelDirect,
+            chips: [],
+            format: .slash,
+            allSkills: skills
+        )
+
+        let fakePolishedLLM = """
+        /ai-video-prompt-director /ai-video-prompt-preflight 请按导演分镜流程，采用 Seedream 5.0 Pro（首帧）+ HappyWan（视频生成）双模管线完成一个 5 秒潮玩风镜头：蓝金奶龙在办公桌上揉眼打哈欠。先只出首帧，不要直接开视频；首帧必须让人一眼看出蓄势状态。
+
+        请先交付镜头表和 5 项零歧义镜头契约，再给 Seedream 5.0 Pro 首帧总览图。
+
+        首帧美术与光线要去 AI 味：用单一有源主光配 4:1 负补光滚降暗部。
+
+        等首帧确认后，再写 HappyWan 的视频稿：删掉首帧静态复述，只写 80–140 词动作因果链。
+
+        严格去 AI 味：禁用发光状态圆点药丸、全大写等宽眉标、赛博斜杠编号。
+        """
+        let unwrappedLLM = PromptOptimizerService.shared.unwrapOptimizedEnvelope(fakePolishedLLM)
+        print("IDEMPOTENCE_TEST agent_len=(\(p1Agent.prompt.count) -> \(p2Agent.prompt.count) -> \(p3Agent.prompt.count)) direct_len=(\(aigcDirect.prompt.count) -> \(p2Direct.prompt.count)) unwrapped_llm=[\(unwrappedLLM.coreIntent)]")
+        guard p1Agent.prompt == p2Agent.prompt,
+              p2Agent.prompt == p3Agent.prompt,
+              p2Agent.wasReoptimizedIdempotently,
+              aigcDirect.prompt == p2Direct.prompt,
+              unwrappedLLM.wasAlreadyOptimized,
+              unwrappedLLM.coreIntent.count < 80 else {
+            print("IDEMPOTENCE_TEST_FAILED")
             exit(1)
         }
         print("OPTIMIZER_V2_ALL_ASSERTIONS_PASSED")
