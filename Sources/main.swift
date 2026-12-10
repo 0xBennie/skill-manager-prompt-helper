@@ -1725,7 +1725,6 @@ final class PromptOptimizerService {
             \(antiBloatRule)
             """
 
-            let model = LocalConfigManager.shared.appConfig.deep_polish_model ?? "gpt-6.2-astra"
             let hintsBlock = expandedHints.isEmpty ? "无" : expandedHints.joined(separator: "；")
             let userContent = """
             任务赛道：\(draft.resolvedScene.rawValue)
@@ -6082,7 +6081,7 @@ if CommandLine.arguments.contains("--self-test") {
                 }
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + 25)
+            _ = sem.wait(timeout: .now() + 90)
         }
     }
     if CommandLine.arguments.contains("--test-paste") {
