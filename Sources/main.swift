@@ -193,8 +193,8 @@ enum PromptScene: String, CaseIterable, Identifiable {
             ]
         case .aigc:
             return [
-                "用白膜和aigc-2做一个5秒的潮玩角色挥手大笑镜头，动作要自然连贯别跳切",
-                "我想照着参考片的节奏做一段15秒人物短片，先把分镜和首帧弄出来给我看"
+                "用seed dream和happy wan做一个5秒年轻人在阴天窗边抬头看雨停的电影感镜头，先给我看首帧",
+                "我想照着参考片的节奏做一段15秒潮玩角色互动短片，先用Seedream出首帧排成总览给我看"
             ]
         case .editAudio:
             return [
@@ -203,21 +203,64 @@ enum PromptScene: String, CaseIterable, Identifiable {
             ]
         case .image:
             return [
-                "帮我做一张苹果官网那种极简白底的产品宣传主图，字少一点高级一点",
+                "用Seedream帮我做一张极简白底的产品宣传主图，字少一点高级一点，不要太AI",
                 "做一张2026年AI编程工具的行业全景汇总图，白底全英文，排名要查最新的真实数据"
             ]
         }
     }
 }
 
-enum PromptModifierChip: String, CaseIterable, Identifiable {
-    case keepLocal = "只改局部"
-    case true3D = "真3D"
-    case englishUI = "全英文"
-    case keyframeFirst = "先看首帧"
-    case confirmCard = "先对齐卡"
+enum PromptOutputStyle: String, CaseIterable, Identifiable {
+    case agentContract = "Agent 指令"
+    case modelDirect = "模型直出稿"
 
     var id: String { rawValue }
+}
+
+enum TaskPolarity: String {
+    case create = "新建创作"
+    case revise = "局部微创"
+    case debug = "根因排错"
+    case audit = "只读拆解"
+}
+
+enum PromptModifierChip: String, CaseIterable, Identifiable {
+    case keepLocal = "只改局部"
+    case lookbookGate = "12x看板"
+    case keyframeFirst = "先看首帧"
+    case deAI = "去AI味"
+    case englishUI = "全英文"
+
+    var id: String { rawValue }
+}
+
+struct PromptHistoryEntry: Codable, Identifiable, Hashable {
+    let id: String
+    let rawInput: String
+    let finalPrompt: String
+    let sceneRaw: String
+    let styleRaw: String
+    let timeLabel: String
+}
+
+struct CompiledPromptDraft {
+    let resolvedScene: PromptScene
+    let polarity: TaskPolarity
+    let outputStyle: PromptOutputStyle
+    let matchedSkills: [SkillItem]
+    let activeSkills: [SkillItem]
+    let guards: [String]
+    let prompt: String
+
+    static let empty = CompiledPromptDraft(
+        resolvedScene: .daily,
+        polarity: .create,
+        outputStyle: .agentContract,
+        matchedSkills: [],
+        activeSkills: [],
+        guards: [],
+        prompt: ""
+    )
 }
 
 enum PetScalePreset: String, CaseIterable, Identifiable {
@@ -831,12 +874,25 @@ final class GitHubService {
     }
 }
 
-// MARK: - Skill-Driven Spoken-to-Pro Prompt Optimizer Engine
+// MARK: - Skill-Driven Spoken-to-Pro Prompt Optimizer Engine v2.0
 
 final class PromptOptimizerService {
     static let shared = PromptOptimizerService()
 
     private static let defaultVoiceCorrections: [(String, String)] = [
+        ("seed dream", "Seedream 5.0 Pro"),
+        ("sea dream", "Seedream 5.0 Pro"),
+        ("c dream", "Seedream 5.0 Pro"),
+        ("即梦生图", "Seedream 5.0 Pro"),
+        ("西梦", "Seedream 5.0 Pro"),
+        ("happy wan", "HappyWan"),
+        ("happy one", "HappyWan"),
+        ("海皮万", "HappyWan"),
+        ("阿里万相", "HappyWan"),
+        ("c audio", "Seed Audio 1.5"),
+        ("formo", "fomo"),
+        ("白膜", "Blender 白模"),
+        ("白魔", "Blender 白模"),
         ("色宿", "配色/色值"),
         ("节凑", "节奏"),
         ("叫上效果", "加上效果"),
@@ -844,15 +900,17 @@ final class PromptOptimizerService {
     ]
 
     private static let defaultOralExpansions: [(String, String)] = [
-        ("太丑", "按 Apple 第一性原理做减法重构：砍掉厚重套娃边框与多余装饰，依靠原生通透质感、字重对比与呼吸感留白建立层次"),
-        ("太ai", "剔除发光状态圆点药丸、全大写等宽眉标、赛博斜杠编号与彩色文字外发光，独立大字标题末尾不加句号"),
-        ("硅谷风", "采用克制编辑感（Editorial Tech）：干净浅色/白底优先、几何无衬线字体、大留白与极细分割线"),
-        ("高级感", "依靠克制的排版比例、光学留白、真实材质或物理光影建立质感，拒绝廉价渐变与形容词堆砌"),
-        ("丝滑", "采用 60fps 动静极差物理阻尼（expo.out 入 / power3.in 出，落定清晰无廉价弹簧抖动）")
+        ("太丑", "按 Apple 第一性原理做减法重构：砍掉厚重套娃边框与多余装饰，依靠原生通透材质、字重对比与呼吸感留白建立层次"),
+        ("不要太ai", "剥离发光状态圆点药丸（如 ● LIVE）、全大写等宽眉标、赛博斜杠编号（01 //）、紫蓝霓虹渐变与文字外发光，独立大字标题末尾严禁句号"),
+        ("太ai", "剥离发光状态圆点药丸、全大写等宽眉标、赛博斜杠编号与彩色文字外发光，独立大字标题末尾严禁句号"),
+        ("硅谷风", "采用克制编辑感（Editorial Tech）：干净浅白底或极浅暖灰底优先、SF Pro / Inter 紧凑负字距（-0.03em）、大留白与极细分割线"),
+        ("高级感", "依靠克制的排版比例、光学留白、真实摄影微距或物理光影建立质感，拒绝廉价渐变与空泛形容词堆砌"),
+        ("电影感", "采用单一物理有源主光 + 4:1~6:1 负补光真实暗部滚降（室内拍人窗外 +2.5 档柔白过曝，禁金光假 HDR 与呲牙营业笑），保留原生 35mm 胶片微纹理"),
+        ("丝滑", "采用 60/120fps 动静极差物理阻尼（expo.out 快速入位 / power3.in 利落收束，落定清晰无廉价弹簧抖动）")
     ]
 
     /// Reads the installed specialized `prompt-optimizer/SKILL.md` rules from disk so optimization is genuinely Skill-driven
-    private lazy var promptOptimizerSkillBody: String = {
+    private var promptOptimizerSkillBody: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
             "\(home)/.agents/skills/prompt-optimizer/SKILL.md",
@@ -861,92 +919,156 @@ final class PromptOptimizerService {
         ]
         for p in candidates {
             if let txt = try? String(contentsOfFile: p, encoding: .utf8), !txt.isEmpty {
-                return String(txt.prefix(3800))
+                return String(txt.prefix(4600))
             }
         }
         return ""
-    }()
+    }
 
     func normalizeAndExpand(_ raw: String) -> (cleaned: String, expandedHints: [String]) {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var corrections = Self.defaultVoiceCorrections
         if let customCorr = LocalConfigManager.shared.promptProfile.voice_corrections {
-            for pair in customCorr where pair.count == 2 {
+            for pair in customCorr.reversed() where pair.count == 2 {
                 corrections.insert((pair[0], pair[1]), at: 0)
             }
         }
+        var appliedTargets: Set<String> = []
         for (wrong, fixed) in corrections {
-            text = text.replacingOccurrences(of: wrong, with: fixed, options: .caseInsensitive)
+            // Prevent double-replacing inside an already expanded model name (e.g., "seedream" inside "Seedream 5.0 Pro")
+            if appliedTargets.contains(where: { $0.lowercased().contains(wrong.lowercased()) }) && text.contains(fixed) {
+                continue
+            }
+            if text.range(of: wrong, options: .caseInsensitive) != nil {
+                text = text.replacingOccurrences(of: wrong, with: fixed, options: .caseInsensitive)
+                appliedTargets.insert(fixed)
+            }
         }
 
-        var expansions: [(String, String)] = []
+        var expansions = Self.defaultOralExpansions
         if let customExp = LocalConfigManager.shared.promptProfile.oral_expansions, !customExp.isEmpty {
-            expansions = customExp.compactMap { $0.count == 2 ? ($0[0], $0[1]) : nil }
-        } else {
-            expansions = Self.defaultOralExpansions
+            let parsed = customExp.compactMap { $0.count == 2 ? ($0[0], $0[1]) : nil }
+            for p in parsed.reversed() {
+                expansions.insert(p, at: 0)
+            }
         }
 
         let lower = text.lowercased()
         var hints: [String] = []
+        var seenTriggers: Set<String> = []
         for (trigger, spec) in expansions {
-            if lower.contains(trigger.lowercased()) && !hints.contains(spec) {
+            let key = trigger.lowercased()
+            if seenTriggers.contains(where: { $0.contains(key) || key.contains($0) }) { continue }
+            if lower.contains(key) && !hints.contains(spec) {
                 hints.append(spec)
+                seenTriggers.insert(key)
             }
         }
-        return (text, hints)
+        return (text, Array(hints.prefix(3)))
     }
 
     func detectScene(for text: String) -> PromptScene {
         let lower = text.lowercased()
         if lower.isEmpty { return .daily }
 
+        if lower.contains("seedream") || lower.contains("happywan") || lower.contains("magi") ||
+            lower.contains("图生视频") || lower.contains("首帧") || lower.contains("尾帧") ||
+            lower.contains("短剧") || lower.contains("分镜") || lower.contains("白模") ||
+            lower.contains("镜头") || lower.contains("kalshi") || lower.contains("人物短片") ||
+            lower.contains("i2v") || lower.contains("r2v") || lower.contains("omni") {
+            // Distinguish pure static poster/image requests using Seedream from video shots
+            let isPureImage = (lower.contains("海报") || lower.contains("主图") || lower.contains("封面") || lower.contains("信息图") || lower.contains("全景图") || lower.contains("汇总图"))
+                && !lower.contains("视频") && !lower.contains("镜头") && !lower.contains("happywan") && !lower.contains("动起来")
+            return isPureImage ? .image : .aigc
+        }
+        if lower.contains("调研") || lower.contains("研究") || lower.contains("拆解") ||
+            lower.contains("学习一下") || lower.contains("扒一下") || lower.contains("竞品") ||
+            lower.contains("twitter") || lower.contains("x上") || lower.contains("依据是什么") ||
+            (lower.contains("对比") && (lower.contains("工具") || lower.contains("市场") || lower.contains("打法"))) {
+            return .research
+        }
+        if lower.contains("剪辑") || lower.contains("剪紧") || lower.contains("配音") ||
+            lower.contains("配乐") || lower.contains("音效") || lower.contains("bgm") ||
+            lower.contains("字幕") || lower.contains("调色") || lower.contains("切片") ||
+            lower.contains("访谈") || lower.contains("改片") || lower.contains("seed audio") {
+            return .editAudio
+        }
+        if lower.contains("launch") || lower.contains("发布片") || lower.contains("宣传片") ||
+            lower.contains("产品视频") || lower.contains("fomo") || lower.contains("plasma") ||
+            lower.contains("功能演示") || lower.contains("hyperframes") || lower.contains("openfilm") {
+            return .launch
+        }
+        if lower.contains("海报") || lower.contains("封面") || lower.contains("主图") ||
+            lower.contains("信息图") || lower.contains("汇总图") || lower.contains("全景图") ||
+            lower.contains("静帧") || lower.contains("生图") || lower.contains("出图") {
+            return .image
+        }
         if lower.contains("推文") || lower.contains("文案") || lower.contains("写一") ||
             lower.contains("汇报") || lower.contains("邮件") || lower.contains("ppt") ||
             lower.contains("slides") || lower.contains("文档") || lower.contains("报告") ||
             lower.contains("改写") || lower.contains("润色文") {
             return .writing
         }
-        if lower.contains("调研") || lower.contains("研究") || lower.contains("分析") ||
-            lower.contains("拆解") || lower.contains("学习一下") || lower.contains("扒一下") ||
-            lower.contains("竞品") || lower.contains("twitter") || lower.contains("x上") ||
-            lower.contains("对比一下") && (lower.contains("工具") || lower.contains("市场") || lower.contains("打法")) {
-            return .research
-        }
-        if lower.contains("剪辑") || lower.contains("剪紧") || lower.contains("配音") ||
-            lower.contains("配乐") || lower.contains("音效") || lower.contains("bgm") ||
-            lower.contains("字幕") || lower.contains("调色") || lower.contains("切片") ||
-            lower.contains("访谈") || lower.contains("改片") {
-            return .editAudio
-        }
-        if lower.contains("launch") || lower.contains("发布片") || lower.contains("宣传片") ||
-            lower.contains("产品视频") || lower.contains("fomo") || lower.contains("plasma") ||
-            lower.contains("功能演示") || lower.contains("hyperframes") {
-            return .launch
-        }
-        if lower.contains("magi") || lower.contains("图生视频") || lower.contains("首帧") ||
-            lower.contains("尾帧") || lower.contains("短剧") || lower.contains("分镜") ||
-            lower.contains("白模") || lower.contains("镜头") || lower.contains("kalshi") ||
-            lower.contains("人物短片") {
-            return .aigc
-        }
-        if lower.contains("海报") || lower.contains("封面") || lower.contains("主图") ||
-            lower.contains("信息图") || lower.contains("汇总图") || lower.contains("全景图") ||
-            lower.contains("静帧") || lower.contains("生图") {
-            return .image
-        }
         if lower.contains("代码") || lower.contains("插件") || lower.contains("界面") ||
             lower.contains("ui") || lower.contains("前端") || lower.contains("弹窗") ||
             lower.contains("bug") || lower.contains("报错") || lower.contains("重构") ||
             lower.contains("github") || lower.contains("swift") || lower.contains("react") ||
-            lower.contains("api") || lower.contains("太丑") {
+            lower.contains("api") || lower.contains("太丑") || lower.contains("有点卡") ||
+            lower.contains("不丝滑") || lower.contains("复制不") {
             return .code
         }
         return .daily
     }
 
-    /// Dynamically matches the top 1–2 specialized local skills from the user's installed SKILL.md catalog!
-    func matchSpecializedSkills(for cleanedText: String, scene: PromptScene, byID: [String: SkillItem]) -> [SkillItem] {
+    func detectPolarity(for cleanedText: String, scene: PromptScene, chips: Set<PromptModifierChip>) -> TaskPolarity {
+        let lower = cleanedText.lowercased()
+        if chips.contains(.keepLocal) { return .revise }
+        if scene == .research { return .audit }
+
+        let debugTokens = ["报错", "为什么不", "为什么我", "怎么不", "失败", "没反应", "卡顿", "有点卡", "不够丝滑", "不丝滑", "复制不", "不会跟着", "crash", "bug", "error", "404", "429", "排查", "查看原因"]
+        if debugTokens.contains(where: { lower.contains($0) }) {
+            return .debug
+        }
+
+        let auditTokens = ["学习一下", "拆解", "调研", "扒一下", "依据是什么", "原理", "帮我看一下", "都在里面了吗"]
+        if auditTokens.contains(where: { lower.contains($0) }) && !lower.contains("做一个") && !lower.contains("生成") {
+            return .audit
+        }
+
+        let reviseTokens = ["改一下", "改得", "改成", "改好", "修改", "微调", "优化一下", "剪紧", "其他别动", "其他功能别", "其他镜头别", "保留", "重新生成", "换个", "换成", "太丑", "太大了", "很奇怪", "中间那段"]
+        if scene == .editAudio || reviseTokens.contains(where: { lower.contains($0) }) {
+            return .revise
+        }
+
+        return .create
+    }
+
+    private func detectMissingContextGate(for cleanedText: String, scene: PromptScene, polarity: TaskPolarity) -> String? {
+        let lower = cleanedText.lowercased()
+        let hasDanglingRef = (lower.contains("照着参考") || lower.contains("照这个") || lower.contains("参考片") || lower.contains("这张图") || lower.contains("这个视频") || lower.contains("下面这段"))
+            && !lower.contains("http") && !lower.contains("/") && cleanedText.count < 72
+        if hasDanglingRef {
+            return "若当前会话尚未附带上述参考素材/目标文件路径，请先提示我补充或定位工作区对应文件，严禁脱离真实参考凭空脑补。"
+        }
+        if polarity == .create && (scene == .launch || scene == .aigc) {
+            let hasDuration = lower.contains("秒") || lower.contains("s") || lower.contains("分钟")
+            let hasRatio = lower.contains("16:9") || lower.contains("9:16") || lower.contains("竖屏") || lower.contains("横屏") || lower.contains("1:1")
+            if !hasDuration || !hasRatio {
+                return "正式生成或写全量代码前，若时长、画幅（默认 16:9）或核心情绪基调尚需拍板，请先用 ≤4 行的确认卡（含你的首推默认值）与我对齐一次。"
+            }
+        }
+        return nil
+    }
+
+    /// Hybrid Domain + Full-Catalog Skill Matcher across all installed SKILL.md entries (up to 3 precision skills)
+    func matchSpecializedSkills(
+        for cleanedText: String,
+        scene: PromptScene,
+        polarity: TaskPolarity,
+        allSkills: [SkillItem],
+        byID: [String: SkillItem]
+    ) -> [SkillItem] {
         let lower = cleanedText.lowercased()
         var picked: [String] = []
 
@@ -954,48 +1076,84 @@ final class PromptOptimizerService {
             if byID[id] != nil && !picked.contains(id) { picked.append(id) }
         }
 
+        // 1. Explicit user skill mention (by slug or display title) always wins first!
+        for sk in allSkills where !sk.isSystemBuiltin && sk.id != "prompt-optimizer" {
+            if lower.contains(sk.id.lowercased()) {
+                pick(sk.id)
+            }
+        }
+
+        // 2. Domain-curated orchestration routing
         switch scene {
         case .launch:
             if lower.contains("fomo") || lower.contains("leo") || lower.contains("60") || lower.contains("丝滑") {
                 pick("leo-fomo-digital-motion")
-            } else if lower.contains("plasma") || lower.contains("实拍") {
+            } else if lower.contains("plasma") || lower.contains("实拍蒙太奇") {
                 pick("plasma-cinema-launch")
-            } else if lower.contains("快剪") || lower.contains("档案") {
+            } else if lower.contains("快剪") || lower.contains("档案") || lower.contains("宣言") {
                 pick("archival-montage-launch")
-            } else {
+            } else if lower.contains("创始人") && (lower.contains("手机") || lower.contains("iphone") || lower.contains("出镜")) {
+                pick("founder-iphone-shoot")
+            } else if lower.contains("创始人") || lower.contains("人物档案") {
+                pick("founder-archival-montage")
+            } else if lower.contains("苹果") || lower.contains("apple") || lower.contains("发布会") {
                 pick("apple-product-video")
+            } else {
+                pick("launch-film-video")
             }
+            if lower.contains("机位") || lower.contains("微距") || lower.contains("景深") { pick("cinematic-shot") }
+            if lower.contains("openfilm") { pick("openfilm") }
             if lower.contains("音乐") || lower.contains("配乐") || lower.contains("音效") || lower.contains("seed audio") {
                 pick("audio-direction-brief")
             }
         case .aigc:
             pick("ai-video-prompt-director")
+            if lower.contains("人物短片") || lower.contains("剧情") || lower.contains("叙事") || lower.contains("连贯") {
+                pick("aigc-director")
+            }
+            if lower.contains("定妆") || lower.contains("参考图") || lower.contains("首尾帧") {
+                pick("film-reference-stills")
+            }
             if lower.contains("白模") { pick("baimo-skills") }
-            if lower.contains("短剧") || lower.contains("kalshi") { pick("kalshi-aigc-skit-ad") }
-            if lower.contains("张力") || lower.contains("冲击") { pick("high-tension-shot-design") }
+            if lower.contains("短剧") || lower.contains("荒诞") || lower.contains("kalshi") { pick("kalshi-aigc-skit-ad") }
+            if lower.contains("动作") || lower.contains("武器") || lower.contains("打斗") { pick("action-showcase-direction") }
+            if lower.contains("张力") || lower.contains("冲击") || lower.contains("悬念") { pick("high-tension-shot-design") }
+            if polarity == .revise || lower.contains("一致") || lower.contains("漂移") { pick("cross-shot-consistency-audit") }
             pick("ai-video-prompt-preflight")
         case .editAudio:
-            if lower.contains("配乐") || lower.contains("配音") || lower.contains("音乐") || lower.contains("音效") {
+            if lower.contains("配乐") || lower.contains("配音") || lower.contains("音乐") || lower.contains("音效") || lower.contains("拟音") || lower.contains("seed audio") {
                 pick("audio-direction-brief")
                 pick("ai-audio-production")
-            } else if lower.contains("切片") || lower.contains("访谈") {
+            } else if lower.contains("切片") || lower.contains("访谈") || lower.contains("播客") {
                 pick("interview-clip")
-            } else if lower.contains("调色") || lower.contains("lut") {
+            } else if lower.contains("space") {
+                pick("space")
+            } else if lower.contains("调色") || lower.contains("偏色") || lower.contains("lut") {
                 pick("video-color-grading")
             } else {
                 pick("video-editing")
             }
         case .image:
-            pick("apple-product-image")
-            if lower.contains("修") || lower.contains("局部") { pick("im2-clean-image") }
+            if lower.contains("电影") || lower.contains("定妆") || lower.contains("剧照") {
+                pick("film-reference-stills")
+            } else {
+                pick("apple-product-image")
+            }
+            if polarity == .revise || lower.contains("修") || lower.contains("局部") || lower.contains("质感") {
+                pick("im2-clean-image")
+            }
         case .code:
-            if lower.contains("ui") || lower.contains("界面") || lower.contains("弹窗") || lower.contains("丑") || lower.contains("苹果") {
+            if lower.contains("复刻") && (lower.contains("网页") || lower.contains("动画") || lower.contains("交互")) {
+                pick("reanimate")
+            }
+            if lower.contains("ui") || lower.contains("界面") || lower.contains("弹窗") || lower.contains("丑") || lower.contains("苹果") || lower.contains("美观") {
                 pick("design")
             }
-            if lower.contains("动画") || lower.contains("动效") || lower.contains("死板") {
+            if lower.contains("动画") || lower.contains("动效") || lower.contains("死板") || lower.contains("互动") {
                 pick("disney-animation-rule-skill")
             }
             if lower.contains("过渡") || lower.contains("css") { pick("transitions-dev") }
+            if lower.contains("浏览器") || lower.contains("网页") && polarity == .debug { pick("chrome-devtools") }
             if lower.contains("ci") || lower.contains("actions") { pick("gh-fix-ci") }
             if lower.contains("lcp") || lower.contains("加载慢") { pick("debug-optimize-lcp") }
             if lower.contains("安全") { pick("security-best-practices") }
@@ -1011,139 +1169,277 @@ final class PromptOptimizerService {
             if lower.contains("doc") || lower.contains("google 文档") { pick("gdocs") }
             if lower.contains("邮件") || lower.contains("gmail") { pick("gmail") }
             if lower.contains("对白") || lower.contains("台词") { pick("dialogue") }
+            if lower.contains("剧本") || lower.contains("故事") { pick("screenwriting-story-craft") }
         case .daily, .auto:
-            if lower.contains("需求") || lower.contains("理清") || lower.contains("方案") {
+            if lower.contains("需求") || lower.contains("理清") || lower.contains("方案") || lower.contains("想法") {
                 pick("requirement-brief-builder")
             }
         }
 
-        return Array(picked.prefix(2)).compactMap { byID[$0] }
+        return Array(picked.prefix(3)).compactMap { byID[$0] }
     }
 
-    /// Rewrites colloquial Mandarin opening fillers into crisp imperative Chinese task phrasing
-    private func polishColloquialOpening(_ cleaned: String, scene: PromptScene) -> String {
+    /// Rewrites colloquial Mandarin opening fillers into crisp imperative Chinese task phrasing tailored to Polarity & Scene
+    private func polishColloquialOpening(_ cleaned: String, scene: PromptScene, polarity: TaskPolarity) -> String {
         var s = cleaned
         let prefixes = [
-            "我想让你帮我", "能不能帮我", "你帮我", "麻烦帮我", "请帮我", "帮我",
-            "我现在想", "我想要", "我想", "我觉得现在", "我觉得", "我感觉"
+            "我想让你帮我", "能不能给我", "能不能帮我", "你能不能", "你帮我", "麻烦帮我", "请帮我", "给我把", "帮我把", "给我", "帮我",
+            "我现在想", "我想要", "我想", "我觉得现在", "我觉得", "我感觉现在", "我感觉"
         ]
         for p in prefixes {
             if s.hasPrefix(p) {
-                s = String(s.dropFirst(p.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ，,：:"))
+                s = String(s.dropFirst(p.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ，,：:。"))
                 break
             }
         }
-        guard !s.isEmpty else { return "" }
-        switch scene {
-        case .daily:
-            return "请针对以下问题做结构化推演并直接给出可执行方案：\(s)。"
-        case .code:
-            return "请在保留现有正常功能与上下文的前提下，完成以下开发/优化任务：\(s)。"
-        case .research:
-            return "请围绕以下主题做基于最新真实证据的深度调研与拆解：\(s)。"
-        case .writing:
-            return "请按真人一线实操语感完成以下内容撰写/改写（剔除一切 AI 套话）：\(s)。"
-        case .launch:
-            return "请规划并制作以下产品发布/动效视频任务：\(s)。"
-        case .aigc:
-            return "请按专业导演分镜与关键帧确认流程，设计并执行以下 AI 视频镜头：\(s)。"
-        case .editAudio:
-            return "请在严格保护已确认素材与段落的前提下，完成以下后期剪辑/声音处理：\(s)。"
-        case .image:
-            return "请按克制编辑感视觉标准，设计并生成以下图像资产：\(s)。"
-        case .auto:
-            return s
+        while s.hasSuffix("。") || s.hasSuffix("！") || s.hasSuffix("呀") || s.hasSuffix("啊") {
+            s = String(s.dropLast())
         }
+        guard !s.isEmpty else { return "" }
+
+        switch polarity {
+        case .debug:
+            return "请先取证复现并定位根因（禁止盲打补丁），彻底解决以下问题并完成实测验证：\(s)。"
+        case .audit:
+            return "请保持只读（不擅自建工程或触发付费生成），基于最新核实证据完成以下调研与结构化拆解：\(s)。"
+        case .revise:
+            switch scene {
+            case .aigc:
+                return "请按原片微创保真原则（锁定已确认角色/场景与其余镜头不动），使用 Seedream 5.0 Pro 首帧确认 + HappyWan 完成以下局部镜头修改：\(s)。"
+            case .launch, .editAudio:
+                return "请严格执行原片微创保真（100% 锁定已成立时间轴、影调与未点名段落），仅针对以下目标做增量精修：\(s)。"
+            default:
+                return "请在严格保留现有正常功能、数据结构与视觉上下文不动的前提下，精准完成以下局部优化：\(s)。"
+            }
+        case .create:
+            switch scene {
+            case .daily, .auto:
+                return "请针对以下目标做第一性原理推演，直接给出首推决策方案与可执行路径：\(s)。"
+            case .code:
+                return "请遵循现有工程架构与 Apple 第一性原理设计标准，实现并验证以下功能：\(s)。"
+            case .research:
+                return "请围绕以下主题做基于最新真实证据的深度调研与拆解：\(s)。"
+            case .writing:
+                return "请按真人一线实操语感完成以下内容撰写（剔除一切 AI 套话与八股腔）：\(s)。"
+            case .launch:
+                return "请按零盲盒两步确认标准，规划并制作以下产品发布/动效视频：\(s)。"
+            case .aigc:
+                return "请按导演分镜流程，采用 Seedream 5.0 Pro（首帧）+ HappyWan（视频生成）双模管线完成以下 AI 视频创作：\(s)。"
+            case .editAudio:
+                return "请按商业级后期与声画同步标准，执行以下剪辑与音频制作任务：\(s)。"
+            case .image:
+                return "请按克制编辑感视觉标准，使用 Seedream 5.0 Pro 设计并生成以下高精图像资产：\(s)。"
+            }
+        }
+    }
+
+    /// Builds a direct two-stage Seedream 5.0 Pro + HappyWan model-ready prompt draft when `.modelDirect` is active!
+    private func buildModelDirectDraft(
+        cleaned: String,
+        scene: PromptScene,
+        expandedHints: [String],
+        chips: Set<PromptModifierChip>
+    ) -> (guards: [String], prompt: String) {
+        let coreSubject = cleaned.replacingOccurrences(of: "先给我看首帧", with: "")
+            .replacingOccurrences(of: "先把首帧弄出来给我看", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ，,。；;"))
+
+        if scene == .image {
+            var lines: [String] = []
+            lines.append("【Seedream 5.0 Pro 高精生图稿 · 原生 2K (seedream-5-0-pro)】")
+            lines.append("主体与构图：\(coreSubject)；采用 9 槽位减法编辑感构图，主体轮廓清晰，四周留足光学呼吸留白。")
+            lines.append("光影与材质：单一物理有源主光配合柔和暗部滚降，真实表面微纹理直出（零塑料磨皮、零廉价紫蓝霓虹泛光）。")
+            if chips.contains(.englishUI) {
+                lines.append("版式文字：画面若含标题/标签一律采用精炼纯英文，SF Pro / Inter 紧凑负字距（-0.03em），平涂锐利无外发光，末尾严禁句号。")
+            } else {
+                lines.append("去 AI 味红线：严禁发光圆点状态药丸（● LIVE）、赛博斜杠编号（01 //）、彩色胶囊套框与文字外发光，独立标题末尾无句号。")
+            }
+            for h in expandedHints { lines.append("风格强化：\(h)。") }
+            return (["模型直出", "Seedream 2K", "9槽位减法", "去AI味"], lines.joined(separator: "\n"))
+        }
+
+        // Default `.modelDirect` for AIGC / Video: Dual-Stage Seedream 5.0 Pro Keyframe + HappyWan I2V Motion Prompt!
+        var lines: [String] = []
+        lines.append("【Stage 1 · Seedream 5.0 Pro 首帧生图稿 (seedream-5-0-pro · 原生 2560×1440 2K 16:9)】")
+        lines.append("画面与起动蓄势：\(coreSubject)。锁定动作即将发生前 0.1s 的蓄势起动姿态（严禁把动作提前做完或摆呆板正面营业假笑），角色视线真实落向互动目标/道具；若含随镜运动品牌 Logo 直接在首帧画准字形与位置。")
+        lines.append("电影光学（防假脸铁律）：单一物理有源主光 + 4:1~6:1 强负补光暗部自然滚降（若有室内白昼窗户，窗外高光保持 +2.5 档柔白过曝，禁窗内外双清金光假 HDR），保留柔和 35mm 胶片颗粒与真实表面微纹理。")
+        lines.append("")
+        lines.append("【Stage 2 · HappyWan 视频生成稿 (Qwen MaaS: happywan · 1080P I2V 增量写法)】")
+        lines.append("@Image 1 is the first frame locking character appearance, environment layout, and lighting.")
+        lines.append("顺时动作因果链（删掉首帧静态复述，严控 80–130 词）：")
+        lines.append("- 0.0–1.5s（起态→触发）：从首帧蓄势姿态平滑起动，明确施力部位与画面左右方位（frame left / frame right），完成核心触发接触：\(coreSubject)；")
+        lines.append("- 1.5–3.5s（物理与神态耦合响应）：呈现接触后的主动作峰值及衣料/发丝/光影/眼神呼吸的自然从属物理响应，不中途突变机位；")
+        lines.append("- 3.5–5.0s（稳定落定余量）：动作自然收束落定在清晰的剪出帧真值（Ending Truth），预留 ≥0.5s 剪辑余量。")
+        lines.append("运镜与保真硬约束：全程单一连续运镜（locked-off 或从第 0 秒贯穿结尾的极慢单一推/跟拍）；Single continuous unbroken take, preserving natural 35mm film grain, subtle skin pores, and soft optical roll-off from the first frame（防磨皮蜡像化与硬锐边）。")
+        for h in expandedHints { lines.append("附加质感约束：\(h)。") }
+
+        return (["双模直出稿", "Seedream 2K首帧", "HappyWan I2V减法", "4:1负补光", "防磨皮锁颗粒"], lines.joined(separator: "\n"))
     }
 
     func buildLocalOptimizedPrompt(
         rawInput: String,
         selectedScene: PromptScene,
+        outputStyle: PromptOutputStyle = .agentContract,
         chips: Set<PromptModifierChip>,
+        excludedSkillIDs: Set<String> = [],
         format: TriggerFormat,
         allSkills: [SkillItem],
         skillsByID: [String: SkillItem]? = nil
-    ) -> (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) {
+    ) -> CompiledPromptDraft {
         let (cleaned, expandedHints) = normalizeAndExpand(rawInput)
         let scene = (selectedScene == .auto) ? detectScene(for: cleaned) : selectedScene
+        let polarity = detectPolarity(for: cleaned, scene: scene, chips: chips)
         guard !cleaned.isEmpty else {
-            return (scene, [], "")
+            return CompiledPromptDraft(
+                resolvedScene: scene,
+                polarity: polarity,
+                outputStyle: outputStyle,
+                matchedSkills: [],
+                activeSkills: [],
+                guards: [],
+                prompt: ""
+            )
         }
 
         let lookup = skillsByID ?? Dictionary(uniqueKeysWithValues: allSkills.map { ($0.id, $0) })
-        let matched = matchSpecializedSkills(for: cleaned, scene: scene, byID: lookup)
-        let skillPrefix = matched.isEmpty ? "" : format.format(skills: matched.map(\.id)).trimmingCharacters(in: .whitespaces)
-        let rewrittenLead = polishColloquialOpening(cleaned, scene: scene)
+        let matched = matchSpecializedSkills(for: cleaned, scene: scene, polarity: polarity, allSkills: allSkills, byID: lookup)
+        let activeSkills = matched.filter { !excludedSkillIDs.contains($0.id) }
+
+        if outputStyle == .modelDirect && (scene == .aigc || scene == .image || scene == .launch) {
+            let direct = buildModelDirectDraft(cleaned: cleaned, scene: scene, expandedHints: expandedHints, chips: chips)
+            return CompiledPromptDraft(
+                resolvedScene: scene,
+                polarity: polarity,
+                outputStyle: outputStyle,
+                matchedSkills: matched,
+                activeSkills: activeSkills,
+                guards: direct.guards,
+                prompt: direct.prompt
+            )
+        }
+
+        let skillPrefix = activeSkills.isEmpty ? "" : format.format(skills: activeSkills.map(\.id)).trimmingCharacters(in: .whitespaces)
+        let rewrittenLead = polishColloquialOpening(cleaned, scene: scene, polarity: polarity)
 
         var specs: [String] = []
+        var guards: [String] = [polarity.rawValue]
+
+        // 1. Polarity-specific execution boundary first!
+        if polarity == .revise {
+            specs.append("局部微创锁（refine_existing）：只修改本次明确点名的目标项，严禁擅自改动其余已正常工作的代码、已成立的镜头时间轴、配色或推倒重做")
+            guards.append("局部微创锁")
+        } else if polarity == .debug {
+            specs.append("根因优先：先用最小日志/断点或复现步骤定位真实根因，讲清原因后再实施治本修复，严禁叠打掩盖症状的脆弱补丁")
+            guards.append("根因定位")
+        } else if polarity == .audit {
+            specs.append("只读核验：未获我明确下一步指令前保持只读（不新建工程、不改现有文件、不跑付费生成）")
+            guards.append("只读保护")
+        }
+
         for hint in expandedHints {
             specs.append(hint)
         }
 
-        // Add concise, high-signal domain execution steps (First-Principles: clarity, boundaries, verification)
+        // 2. High-signal domain engineering & anti-pitfall contracts
         switch scene {
         case .daily, .auto:
-            specs.append("结论先行：开头直接给出你的核心判断与首推方案，再拆解关键取舍（Trade-offs）、潜在风险与立刻能做的第一步")
-            specs.append("若我的描述缺少决定方向的关键信息，先提出 1–2 个最关键的澄清问题并附你的默认假设，不要输出泛泛而谈的教科书清单")
+            specs.append("结论先行：首段直接给出你的核心判断与首推方案，随后用精炼要点列出关键取舍（Trade-offs）、潜在坑点与立刻能执行的第一步")
+            specs.append("拒绝正确的废话与填空模板：若缺少决定走向的输入，在开头用 ≤4 行确认卡（附默认推荐项）提问对齐")
+            guards.append("结论先行")
         case .code:
-            specs.append("先查现有代码与根因再动手，复用当前技术栈，禁止层层打补丁或擅自改动无关模块")
-            specs.append("涉及界面/交互时遵循 Apple 第一性原理（减法层级、克制留白、原生通透质感）；交付前必须编译自测并核验实际渲染画面")
+            if polarity != .debug {
+                specs.append("先查现有代码结构与调用链再动手，100% 复用当前技术栈，不引入冗余依赖或破坏既有接口")
+            }
+            specs.append("涉及 UI/动效时遵循 Apple 第一性原理（减法层级、原生通透磨砂材质、紧凑字距、60/120fps 顺滑阻尼）；交付前必须编译跑通自测并亲眼核验实际渲染画面")
+            guards.append("Apple HIG")
+            guards.append("编译实测")
         case .research:
-            specs.append("联网核实最新事实、数据与日期（严禁凭旧印象编造），明确区分『已核实证据』与『分析推断』并附上来源")
-            specs.append("若是参考片/竞品拆解，按『核心钩子 → 结构/构图 → 节奏/交互机制 → 技术实现路线 → 我方可直接复用的打法』输出")
+            specs.append("联网核实最新真实数据、事实与日期（X/Twitter 数据优先走 6551 opentwitter），严格区分『已核实客观证据』与『分析推断』并附可点击出处")
+            specs.append("若属参考片/竞品学习，按『选题钩子 → 空间几何锚点 → 节奏切点 → 技术实现路线 → 配乐声线』5 层提取我方可直接复用的打法")
+            guards.append("联网核实")
+            guards.append("5层拆解")
         case .writing:
-            specs.append("锁定目标读者视角，开门见山给核心观点或事实；彻底删掉『总而言之/不仅如此/赋能/革故鼎新』等 AI 八股连接词")
-            specs.append("控制段落呼吸感，一句一意，独立大字标题末尾不加句号，可直接复制发布")
+            specs.append("锁定目标受众与一线实操者语感，开门见山给核心判断或事实；彻底剔除『总而言之/不仅如此/赋能/闭环』等 AI 八股腔连接词")
+            specs.append("控制段落呼吸感与信息密度，独立大字标题末尾严禁加句号，输出即终稿可直接复制发布")
+            guards.append("去AI八股")
         case .launch:
-            specs.append("采用 16:9 满屏真实产品界面（严禁虚构假 UI 或黑底缩窗 PPT 版式）与 AE 级真 3D 立体空间（engine/3d / Blender，禁 2.5D 纸片降级）")
-            specs.append("严守去 AI 味规范（零发光圆点药丸、零外发光、独立大字无句号）；片头锁 2 帧封面，成片后 open -R 定位唯一终版 MP4")
+            if polarity == .create || chips.contains(.lookbookGate) {
+                specs.append("必过零盲盒两步闸门：动工前先对齐本片独立内容气质，并调用 style_lookbook.py 直发 2–3 张 12x 视觉看板大图供我按格号挑选，列清『网上真实实拍 / Seedream+HappyWan 生成 / 真实 UI / 代码动效』四象限分工后再写代码")
+                guards.append("12x看板闸门")
+            }
+            specs.append("版式与动效铁律：16:9 满屏真实产品界面（严禁虚构假 UI 或死板 PPT 黑底缩窗）；优先采用清爽浅白底/毛玻璃 2D 平面动效与光学滚轮，克制按需点睛真 3D（严禁把普通列表全包成笨重暗黑金属砖块）")
+            specs.append("交片四道防火墙：零发光圆点药丸/零外发光/紧凑负字距/标题无句号；片头锁 f0–f1 两帧配 cover.png，全量前先审 ≥960×540 高分试帧，过 video_gate.py 校验并清理中间残留")
+            guards.append("清爽2D优先")
+            guards.append("video_gate验收")
         case .aigc:
-            specs.append("先交镜头表与 GPT Image 2.6 首帧预览图供我确认，确认前绝不直接跑视频生成开盲盒")
-            specs.append("单镜只锁一个清晰主动作因果链（起态→触发接触→响应→稳定末态），用画面左右（frame left/right），短镜头保持全程单一连续运镜防跳切")
+            specs.append("默认双模硬路由（不开盲盒）：先完整读完镜头导演技能，交出镜头表 + 5 项零歧义镜头契约 + Seedream 5.0 Pro（seedream-5-0-pro，原生 2560×1440 2K 16:9 外部 API）首帧预览总览图，经我确认首帧后再提交 HappyWan（Qwen MaaS 直连 happywan / happywan-prime / wan3.0-video，严禁回退 Higgsfield）生成视频")
+            specs.append("首帧与 I2V 质量铁律：Seedream 首帧锁动作发生前 0.1s 的起动蓄势姿态与真实视线朝向（单一有源主光 + 4:1~6:1 负补光暗部滚降，禁金光假 HDR 与营业假笑）；HappyWan I2V 稿删掉首帧静态复述，写 80–140 词顺时动作因果链（frame left/right + 单一连续运镜 + 保留原生 2K 胶片颗粒与毛孔防磨皮蜡像化）")
+            specs.append("回片验收：预留 ≥0.5s 剪辑余量，回片必跑 post-check / ffmpeg scdet 逐帧突变扫描确认零跳切、动作与人脸/徽章无崩坏后再入库")
+            guards.append("Seedream 2K首帧")
+            guards.append("HappyWan视频")
+            guards.append("防磨皮&零跳切")
         case .editAudio:
-            specs.append("严格局部修改：只动本次点名的问题段落，其余已确认镜头、机位、构图与原声保持原样不动")
-            specs.append("涉及配乐/拟音/配音先给听感方向与卡点方案，确认后走 Higgsfield CLI 商业级模型（禁用本地合成假音频），音字对齐误差 ≤1 帧")
+            specs.append("声音通道铁律：涉及配乐/拟音/旁白动工前必先过 audio-direction-brief 给首推+备选听感与关键卡点方案；确认后统一走 Higgsfield CLI（seed_audio_1_5 / elevenlabs_music_v2_5 / mirelo_text_to_audio / elevenlabs_v4），永久禁用本地合成假波形或系统机械 TTS")
+            specs.append("对齐与响度验收：用 whisper-cli 校验字幕与真实人声起音零偏移（≤±20ms，禁线性估算），纯字卡禁 >0.25s 绝对静音断音，终混按 -14 LUFS / -1.0 dBTP 与 video_gate.py 验收")
+            guards.append("Higgsfield真音频")
+            guards.append("-14LUFS零偏移")
         case .image:
-            specs.append("走 GPT Image 2.6 Sunburst 高精生成；白底或极浅灰编辑感画布优先、少字精炼大留白、零发光圆点药丸与外发光、标题末尾无句号")
+            specs.append("模型与构图：默认走 Seedream 5.0 Pro（seedream-5-0-pro，原生 2K 外部 API 直连，禁内置 imagegen 与回退 Higgsfield）；采用 9 槽位减法编辑感画布（干净白底或极浅暖灰底优先、主体留足安全呼吸留白）")
+            specs.append("去 AI 味排版：全程紧凑负字距（-0.04em ~ -0.01em）、平涂锐利无外发光，严禁发光圆点状态药丸（● LIVE）、赛博斜杠编号（01 //）与句末句号；若是榜单/全景图必先联网核实最新真实数据")
+            guards.append("Seedream 2K")
+            guards.append("去AI味排版")
         }
 
-        if chips.contains(.keepLocal) && scene != .editAudio {
-            specs.insert("严格局部边界：只修改本次明确指出的对象，严禁改动其余已正常工作的内容或推倒重做", at: 0)
-        }
-        if chips.contains(.true3D) && scene != .launch {
-            specs.append("空间维度采用真 3D 物理厚度与光影（Blender / Three.js），不用 2.5D 扁平纸片")
-        }
-        if chips.contains(.englishUI) {
-            specs.append("所有界面文案、标题与图表标签统一使用自然克制的纯英文，标题末尾不加句号")
+        // 3. Explicit user Modifier Chips (honored deterministically in both local & LLM modes!)
+        if chips.contains(.lookbookGate) && scene != .launch {
+            specs.insert("视觉零盲盒闸门：正式编码或渲染前，先调用 style_lookbook.py 调出 2–3 张 12x 视觉看板大图供我按格号确认调性与版式", at: 0)
+            if !guards.contains("12x看板闸门") { guards.append("12x看板闸门") }
         }
         if chips.contains(.keyframeFirst) && scene != .aigc {
-            specs.append("正式重投入或批量生成前，先出首帧/单张小样给我确认")
+            specs.append("首帧先行：任何批量生成或高耗时渲染前，先出 Seedream 5.0 Pro 单张关键帧/高分静帧试样给我确认")
+            if !guards.contains("先看首帧") { guards.append("先看首帧") }
         }
-        if chips.contains(.confirmCard) {
-            specs.append("动工前若有实质影响结果的参数缺口，先输出一张 ≤5 行的【理解确认卡】（含默认推荐 + 1 个备选）与我对齐")
+        if chips.contains(.deAI) && scene != .image && scene != .launch {
+            specs.append("严格去 AI 味：剥离发光状态圆点药丸、全大写等宽眉标、赛博斜杠编号、紫蓝霓虹渐变与文字外发光，独立标题末尾不加句号")
+            if !guards.contains("去AI味") { guards.append("去AI味") }
+        }
+        if chips.contains(.englishUI) {
+            specs.append("全英文视觉文案：画面内所有 UI 标签、标题与图表文案统一采用地道克制的纯英文，标题末尾不加句号")
+            guards.append("全英文文案")
+        }
+
+        if let missingGate = detectMissingContextGate(for: cleaned, scene: scene, polarity: polarity) {
+            specs.append(missingGate)
+            guards.append("缺口对齐卡")
         }
 
         var outLines: [String] = []
         if !skillPrefix.isEmpty { outLines.append(skillPrefix) }
         outLines.append(rewrittenLead)
         outLines.append("")
-        outLines.append("具体要求与边界：")
+        outLines.append("执行约束与验收边界：")
         for (i, sp) in specs.enumerated() {
-            outLines.append("\(i + 1). \(sp)。")
+            let trimmedSp = sp.trimmingCharacters(in: CharacterSet(charactersIn: "。；; "))
+            outLines.append("\(i + 1). \(trimmedSp)。")
         }
-        outLines.append("")
-        outLines.append("交付前请对照上述要求自检一遍，确保没有遗漏约束或引入未授权改动。")
 
-        return (scene, matched, outLines.joined(separator: "\n"))
+        return CompiledPromptDraft(
+            resolvedScene: scene,
+            polarity: polarity,
+            outputStyle: outputStyle,
+            matchedSkills: matched,
+            activeSkills: activeSkills,
+            guards: guards,
+            prompt: outLines.joined(separator: "\n")
+        )
     }
 
-    /// Skill-Driven LLM Rewriter: loads `prompt-optimizer/SKILL.md` + matched domain `SKILL.md`s + user's personal profile!
+    /// Skill-Driven LLM Rewriter v2.0: preserves voice corrections, polarity, chips, output style (Agent vs Seedream+HappyWan direct), and matched skills!
     func deepPolishWithLLM(
         rawInput: String,
-        scene: PromptScene,
-        matchedSkills: [SkillItem],
+        draft: CompiledPromptDraft,
+        chips: Set<PromptModifierChip>,
         skillPrefix: String,
-        localDraft: String,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1154,17 +1450,39 @@ final class PromptOptimizerService {
                 return
             }
 
-            // Read excerpts of matched specialized SKILL.md files so the LLM optimizes using REAL domain skill knowledge!
+            let (cleanedInput, expandedHints) = self.normalizeAndExpand(rawInput)
+
             var domainSkillContext = ""
-            for sk in matchedSkills {
+            for sk in draft.activeSkills {
                 if let content = try? String(contentsOfFile: sk.filePath, encoding: .utf8) {
-                    let excerpt = String(content.prefix(1400))
+                    let excerpt = String(content.prefix(1350))
                     domainSkillContext += "\n--- Matched Local Skill: \(sk.id) ---\n\(excerpt)\n"
                 }
             }
 
             let extraSys = LocalConfigManager.shared.promptProfile.extra_system_prompt ?? ""
             let optimizerSkill = self.promptOptimizerSkillBody
+            let chipList = chips.map(\.rawValue).sorted().joined(separator: "、")
+            let outputModeInstruction: String = {
+                if draft.outputStyle == .modelDirect && (draft.resolvedScene == .aigc || draft.resolvedScene == .image || draft.resolvedScene == .launch) {
+                    if draft.resolvedScene == .image {
+                        return "当前为【模型直出稿】模式：请直接输出一段可直接喂给 `Seedream 5.0 Pro` (`seedream-5-0-pro`，原生 2K) 的高纯度生图提示词（含主体构图、单一有源光路与真实微纹理、紧凑留白排版与去 AI 味红线），删除 8K/masterpiece 等无效生图废词，不要写发给 Agent 的流程客套话。"
+                    }
+                    return """
+                    当前为【模型直出稿（Seedream 首帧 + HappyWan 视频双联稿）】模式：请把用户的口语画面直接编译为两段可即拷即用的模型提示词（严禁任何填空占位符，删净 8K/cinematic/masterpiece/no blur 等 6 类空话）：
+                    1) `【Stage 1 · Seedream 5.0 Pro 首帧生图稿 (seedream-5-0-pro · 2K 16:9)】`：具体写出主体材质外观、动作发生前 0.1s 的起动蓄势姿态与真实视线落点、空间前后景层次、单一物理有源主光 + 4:1 负补光暗部滚降（室内窗外 +2.5 档柔白过曝，禁金光假 HDR 与营业假笑）与 35mm 胶片微纹理。
+                    2) `【Stage 2 · HappyWan 视频生成稿 (Qwen MaaS: happywan · 1080P I2V)】`：首行写 `@Image 1 is the first frame locking character appearance, environment, and lighting.`；随后用高密度英文（附简短中文分拍说明，英文主体严控 85–130 词，绝不重复描述首帧已有的静态外貌背景）按时间分拍写清 `起态 → 施力/接触触发 → 主动作与衣发/光影/表情物理耦合响应 → 稳定末态（Ending Truth）`，方位统一用 `frame left / frame right`，全程锁定单一连续运镜，末尾锁死 `Single continuous unbroken take, preserving natural 35mm film grain, subtle skin pores, and soft optical roll-off from the first frame.`
+                    """
+                } else {
+                    return """
+                    当前为【Agent 执行契约 Prompt】模式：
+                    - 若已给定技能路由前缀 `\(skillPrefix)`，必须原样保留在第一行（为空则不加）。
+                    - 必须严格遵守任务极性 `\(draft.polarity.rawValue)`（若是『局部微创』严禁塞入新建整片重做流程；若是『新建创作』的视频/视觉任务必须保留零盲盒确认闸门；AIGC 视频任务必须锁定 `Seedream 5.0 Pro` 首帧确认 → `HappyWan` Qwen MaaS 生成视频的默认双模路由，绝不写成旧的 GPT Image 或 MAGI-2，除非用户原话点名要旧模型）。
+                    - 必须 100% 落实用户显式勾选的修饰开关：`\(chipList.isEmpty ? "无额外开关" : chipList)`。
+                    - 直接输出最终可直接粘贴发送给 AI Agent 的成品中文 Prompt 正文（自然犀利的重写目标段 + 3–5 条高含金量边界与验收条件），不要包裹 ``` 代码块，不要任何前后解释语，绝对禁止出现 `[填写...]` 占位符。
+                    """
+                }
+            }()
 
             let systemPrompt = """
             \(optimizerSkill)
@@ -1175,16 +1493,22 @@ final class PromptOptimizerService {
             【当前任务匹配的本机专项 Skill 参考】
             \(domainSkillContext.isEmpty ? "（通用任务，无额外专项 Skill）" : domainSkillContext)
 
-            输出硬规则：
-            - 若输入中已给定技能路由前缀 `\(skillPrefix)`，请原样保留在第一行（若为空则不加）。
-            - 直接输出最终可直接粘贴发送给 AI 的成品中文 Prompt 正文（不要包裹在 ``` 代码块里，不要任何前后解释语，绝对禁止出现 `[填写...]` 占位符）。
-            - 把用户的口语大白话真正重写成自然、犀利、具体的指令段落 + 3–5 条高含金量执行边界与验收条件。
+            【本次输出形态与硬约束】
+            \(outputModeInstruction)
             """
 
             let model = LocalConfigManager.shared.appConfig.deep_polish_model ?? "gpt-5.4-mini"
+            let hintsBlock = expandedHints.isEmpty ? "无" : expandedHints.joined(separator: "；")
             let userContent = """
-            任务赛道：\(scene.rawValue)
-            用户原始口语大白话：\(rawInput)
+            任务赛道：\(draft.resolvedScene.rawValue)
+            任务极性：\(draft.polarity.rawValue)
+            输出模式：\(draft.outputStyle.rawValue)
+            用户勾选修饰标签：\(chipList.isEmpty ? "无" : chipList)
+            用户口语原话（已做同音词纠偏）：\(cleanedInput)
+            命中的个人语境翻译：\(hintsBlock)
+
+            本地规则编译器生成的基线参考（请在此基础上把任务描述重写得更具体、自然、直击痛点，同时完整保留其中的模型路由、芯片开关与防坑硬边界）：
+            \(draft.prompt)
             """
 
             var body: [String: Any] = [
@@ -1195,7 +1519,7 @@ final class PromptOptimizerService {
                 ]
             ]
             if !model.hasPrefix("gpt-5") && !model.hasPrefix("o") {
-                body["temperature"] = 0.3
+                body["temperature"] = 0.25
             }
 
             guard let url = URL(string: "https://api.openai.com/v1/chat/completions"),
@@ -1658,7 +1982,7 @@ final class SkillStore: ObservableObject {
     @Published var pullingRepoIDs: Set<Int> = []
     private var onlineDebounceWork: DispatchWorkItem?
 
-    // Prompt Optimizer state (cached local draft + async LLM polish)
+    // Prompt Optimizer v2.0 state (cached local draft + dual output style + interactive skill pills + history + async LLM polish)
     @Published var promptRawInput: String = "" {
         didSet {
             aiPolishedPrompt = nil
@@ -1676,6 +2000,13 @@ final class SkillStore: ObservableObject {
             }
         }
     }
+    @Published var promptOutputStyle: PromptOutputStyle = .agentContract {
+        didSet {
+            aiPolishedPrompt = nil
+            rebuildLocalPromptImmediately()
+            scheduleAutoAIPolish()
+        }
+    }
     @Published var promptChips: Set<PromptModifierChip> = [] {
         didSet {
             aiPolishedPrompt = nil
@@ -1683,7 +2014,15 @@ final class SkillStore: ObservableObject {
             scheduleAutoAIPolish()
         }
     }
-    @Published private(set) var cachedLocalDraft: (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) = (.daily, [], "")
+    @Published var excludedOptimizerSkillIDs: Set<String> = [] {
+        didSet {
+            aiPolishedPrompt = nil
+            rebuildLocalPromptImmediately()
+            scheduleAutoAIPolish()
+        }
+    }
+    @Published var promptHistory: [PromptHistoryEntry] = []
+    @Published private(set) var cachedLocalDraft: CompiledPromptDraft = .empty
     @Published var autoAIPolishEnabled: Bool = true
     @Published var aiPolishedPrompt: String? = nil
     @Published var isPolishingPrompt: Bool = false
@@ -1713,6 +2052,10 @@ final class SkillStore: ObservableObject {
         self.hotkeyPreset = HotkeyPreset(rawValue: savedHotkey) ?? .optSpace
         self.pinnedIDs = Set(UserDefaults.standard.stringArray(forKey: "sf_pinned_ids") ?? [])
         self.recentIDs = UserDefaults.standard.stringArray(forKey: "sf_recent_ids") ?? []
+        if let histData = UserDefaults.standard.data(forKey: "sf_prompt_history"),
+           let decoded = try? JSONDecoder().decode([PromptHistoryEntry].self, from: histData) {
+            self.promptHistory = decoded
+        }
         reloadSkillsSync()
     }
 
@@ -1796,22 +2139,72 @@ final class SkillStore: ObservableObject {
         cachedLocalDraft = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
             rawInput: promptRawInput,
             selectedScene: promptScene,
+            outputStyle: promptOutputStyle,
             chips: promptChips,
+            excludedSkillIDs: excludedOptimizerSkillIDs,
             format: triggerFormat,
             allSkills: allSkills,
             skillsByID: skillsByID
         )
     }
 
-    var optimizedPromptResult: (resolvedScene: PromptScene, matchedSkills: [SkillItem], prompt: String) {
+    var optimizedPromptResult: CompiledPromptDraft {
+        let base = cachedLocalDraft
         if let polished = aiPolishedPrompt, !polished.isEmpty {
-            return (cachedLocalDraft.resolvedScene, cachedLocalDraft.matchedSkills, polished)
+            return CompiledPromptDraft(
+                resolvedScene: base.resolvedScene,
+                polarity: base.polarity,
+                outputStyle: base.outputStyle,
+                matchedSkills: base.matchedSkills,
+                activeSkills: base.activeSkills,
+                guards: base.guards,
+                prompt: polished
+            )
         }
-        return cachedLocalDraft
+        return base
     }
 
     func togglePromptChip(_ chip: PromptModifierChip) {
         if promptChips.contains(chip) { promptChips.remove(chip) } else { promptChips.insert(chip) }
+    }
+
+    func toggleOptimizerSkill(_ id: String) {
+        if excludedOptimizerSkillIDs.contains(id) {
+            excludedOptimizerSkillIDs.remove(id)
+        } else {
+            excludedOptimizerSkillIDs.insert(id)
+        }
+    }
+
+    func restoreHistoryEntry(_ entry: PromptHistoryEntry) {
+        if let st = PromptOutputStyle(rawValue: entry.styleRaw) {
+            promptOutputStyle = st
+        }
+        promptRawInput = entry.rawInput
+        aiPolishedPrompt = entry.finalPrompt
+        polishDebounceWork?.cancel()
+    }
+
+    private func recordPromptHistory(raw: String, finalPrompt: String, scene: PromptScene, style: PromptOutputStyle) {
+        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRaw.isEmpty, !finalPrompt.isEmpty else { return }
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        let entry = PromptHistoryEntry(
+            id: UUID().uuidString,
+            rawInput: trimmedRaw,
+            finalPrompt: finalPrompt,
+            sceneRaw: scene.rawValue,
+            styleRaw: style.rawValue,
+            timeLabel: df.string(from: Date())
+        )
+        var list = promptHistory.filter { $0.rawInput != trimmedRaw || $0.styleRaw != style.rawValue }
+        list.insert(entry, at: 0)
+        if list.count > 10 { list = Array(list.prefix(10)) }
+        promptHistory = list
+        if let encoded = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(encoded, forKey: "sf_prompt_history")
+        }
     }
 
     private func scheduleAutoAIPolish() {
@@ -1822,7 +2215,7 @@ final class SkillStore: ObservableObject {
             self?.runDeepPolish(silent: true)
         }
         polishDebounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.80, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.72, execute: work)
     }
 
     func runDeepPolish(silent: Bool = false) {
@@ -1830,28 +2223,31 @@ final class SkillStore: ObservableObject {
         guard !raw.isEmpty, !isPolishingPrompt else { return }
         rebuildLocalPromptImmediately()
         let local = cachedLocalDraft
-        let prefix = local.matchedSkills.isEmpty ? "" : triggerFormat.format(skills: local.matchedSkills.map(\.id)).trimmingCharacters(in: .whitespaces)
+        let prefix = local.activeSkills.isEmpty ? "" : triggerFormat.format(skills: local.activeSkills.map(\.id)).trimmingCharacters(in: .whitespaces)
         let snapshotInput = raw
         let snapshotScene = promptScene
+        let snapshotStyle = promptOutputStyle
         let snapshotChips = promptChips
+        let snapshotExcluded = excludedOptimizerSkillIDs
         isPolishingPrompt = true
         PromptOptimizerService.shared.deepPolishWithLLM(
             rawInput: raw,
-            scene: local.resolvedScene,
-            matchedSkills: local.matchedSkills,
-            skillPrefix: prefix,
-            localDraft: local.prompt
+            draft: local,
+            chips: snapshotChips,
+            skillPrefix: prefix
         ) { [weak self] res in
             guard let self = self else { return }
             self.isPolishingPrompt = false
-            // Discard stale response if user kept typing
+            // Discard stale response if user changed input, chips, style, or toggled skills!
             guard self.promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines) == snapshotInput,
                   self.promptScene == snapshotScene,
-                  self.promptChips == snapshotChips else { return }
+                  self.promptOutputStyle == snapshotStyle,
+                  self.promptChips == snapshotChips,
+                  self.excludedOptimizerSkillIDs == snapshotExcluded else { return }
             switch res {
             case .success(let polished):
                 self.aiPolishedPrompt = polished
-                if !silent { self.showToast("已由 prompt-optimizer 精修") }
+                if !silent { self.showToast("已由 prompt-optimizer v2 精修") }
             case .failure(let err):
                 if !silent { self.showToast("润色失败：\(err.localizedDescription)") }
             }
@@ -1860,14 +2256,16 @@ final class SkillStore: ObservableObject {
 
     func copyOptimizedPrompt() {
         rebuildLocalPromptImmediately()
-        let out = optimizedPromptResult.prompt
+        let res = optimizedPromptResult
+        let out = res.prompt
         guard !promptRawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast("请先输入你的口语想法")
             return
         }
+        recordPromptHistory(raw: promptRawInput, finalPrompt: out, scene: res.resolvedScene, style: res.outputStyle)
         writeClipboard(out)
-        showToast("已复制优化后的 Prompt")
-        triggerCelebration(speech: "Prompt 好了")
+        showToast(res.outputStyle == .modelDirect ? "已复制 Seedream+HappyWan 模型稿" : "已复制优化后的 Prompt")
+        triggerCelebration(speech: res.outputStyle == .modelDirect ? "双模提示词好啦！" : "Prompt 好了")
         maybeAutoClose()
     }
 
@@ -3004,9 +3402,20 @@ struct SearchInputView: NSViewRepresentable {
 // MARK: - Native AppKit Multi-line Prompt Input (Reliable ⌘V / Right-Click Paste / IME in Non-Activating NSPanel)
 
 final class PlainPromptTextView: NSTextView {
+    var onCommandReturn: (() -> Void)?
+
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if mods == [.command] && (event.keyCode == 36 || event.keyCode == 76) {
+            onCommandReturn?()
+            return
+        }
+        super.keyDown(with: event)
+    }
 
     override func paste(_ sender: Any?) {
         pastePlainTextFromClipboard(sender)
@@ -3034,6 +3443,7 @@ final class PlainPromptTextView: NSTextView {
 struct PromptInputTextView: NSViewRepresentable {
     @Binding var text: String
     var focusTrigger: Int
+    var onCommandReturn: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -3074,6 +3484,9 @@ struct PromptInputTextView: NSViewRepresentable {
         tv.textColor = NSColor(calibratedRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
         tv.insertionPointColor = NSColor(calibratedRed: 0.086, green: 0.255, blue: 0.478, alpha: 1.0)
         tv.textContainerInset = NSSize(width: 5, height: 7)
+        tv.onCommandReturn = { [weak coord = context.coordinator] in
+            coord?.parent.onCommandReturn?()
+        }
         tv.delegate = context.coordinator
 
         scroll.documentView = tv
@@ -3197,10 +3610,58 @@ struct SkillPickerView: View {
                 .foregroundColor(store.panelMode == .local ? AppleUI.tertiaryLabel : AppleUI.accentBlue)
 
             if store.panelMode == .optimizer {
-                Text("Prompt 口语优化工坊")
-                    .font(.system(size: 13, weight: .semibold))
+                Text("Prompt 工坊")
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(AppleUI.primaryLabel)
-                Spacer()
+
+                // Dual Output Target Switch: Agent Contract vs Seedream+HappyWan Direct Model Prompt
+                HStack(spacing: 1) {
+                    ForEach(PromptOutputStyle.allCases) { st in
+                        let sel = store.promptOutputStyle == st
+                        Button { store.promptOutputStyle = st } label: {
+                            Text(st == .agentContract ? "Agent指令" : "模型直出")
+                                .font(.system(size: 10, weight: sel ? .semibold : .regular))
+                                .foregroundColor(sel ? AppleUI.primaryLabel : AppleUI.tertiaryLabel)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(sel ? Color.white.opacity(0.95) : Color.clear)
+                                        .shadow(color: sel ? Color.black.opacity(0.06) : .clear, radius: 1.5, y: 0.5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(Color.black.opacity(0.055)))
+                .help("Agent指令：发给 Claude/Codex/Antigravity 统筹执行；模型直出：直接生成 Seedream 首帧 + HappyWan 视频双联提示词")
+
+                Spacer(minLength: 2)
+
+                if !store.promptHistory.isEmpty {
+                    Menu {
+                        ForEach(store.promptHistory) { item in
+                            Button("[\(item.sceneRaw)] \(String(item.rawInput.prefix(22)))\(item.rawInput.count > 22 ? "…" : "") (\(item.timeLabel))") {
+                                store.restoreHistoryEntry(item)
+                            }
+                        }
+                        Divider()
+                        Button("清空历史记录") {
+                            store.promptHistory.removeAll()
+                            UserDefaults.standard.removeObject(forKey: "sf_prompt_history")
+                        }
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(AppleUI.secondaryLabel)
+                            .frame(width: 22, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("回溯最近复制过的 Prompt")
+                }
             } else {
                 SearchInputView(
                     text: $store.searchText,
@@ -3379,11 +3840,12 @@ struct SkillPickerView: View {
             ZStack(alignment: .topLeading) {
                 PromptInputTextView(
                     text: $store.promptRawInput,
-                    focusTrigger: store.focusPromptTrigger
+                    focusTrigger: store.focusPromptTrigger,
+                    onCommandReturn: { store.copyOptimizedPrompt() }
                 )
 
                 if store.promptRawInput.isEmpty {
-                    Text("直接用大白话讲或 ⌘V 粘贴内容（停顿 0.8s 自动调用 prompt-optimizer + 专项 Skill 重写）…")
+                    Text("直接讲大白话或 ⌘V 粘贴（视频默认锁 Seedream 首帧 + HappyWan 生成；按 ⌘↩ 一键复制）…")
                         .font(.system(size: 11.5))
                         .foregroundColor(AppleUI.tertiaryLabel)
                         .padding(.horizontal, 10)
@@ -3391,7 +3853,7 @@ struct SkillPickerView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .frame(height: 76)
+            .frame(height: 72)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.78)))
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(AppleUI.hairline, lineWidth: 0.7))
 
@@ -3471,23 +3933,55 @@ struct SkillPickerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 5) {
-                        let skillNames = (["prompt-optimizer"] + result.matchedSkills.map(\.id)).joined(separator: " + ")
-                        Text(store.aiPolishedPrompt != nil ? "Skill 精修完成 · \(result.resolvedScene.rawValue)" : "结构化初稿 · \(result.resolvedScene.rawValue)")
+                    HStack(spacing: 4) {
+                        Text(store.aiPolishedPrompt != nil ? "Skill 精修 · \(result.resolvedScene.rawValue)" : "五维初稿 · \(result.resolvedScene.rawValue)")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(AppleUI.accentBlue)
-                        Text("(\(skillNames))")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(AppleUI.tertiaryLabel)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer()
+
+                        ForEach(result.guards.prefix(3), id: \.self) { g in
+                            Text(g)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundColor(AppleUI.accentBlue.opacity(0.88))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(AppleUI.accentBlue.opacity(0.09)))
+                        }
+
+                        Spacer(minLength: 2)
                         if store.isPolishingPrompt {
                             HStack(spacing: 3) {
                                 ProgressView().scaleEffect(0.45).frame(width: 12, height: 12)
                                 Text("精修中")
                                     .font(.system(size: 9.5))
                                     .foregroundColor(AppleUI.tertiaryLabel)
+                            }
+                        }
+                    }
+
+                    if !result.matchedSkills.isEmpty && result.outputStyle == .agentContract {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                ForEach(result.matchedSkills) { sk in
+                                    let enabled = !store.excludedOptimizerSkillIDs.contains(sk.id)
+                                    Button {
+                                        store.toggleOptimizerSkill(sk.id)
+                                    } label: {
+                                        HStack(spacing: 2.5) {
+                                            Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
+                                                .font(.system(size: 8.5))
+                                            Text("/\(sk.id)")
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                        }
+                                        .foregroundColor(enabled ? AppleUI.primaryLabel : AppleUI.tertiaryLabel)
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Capsule().fill(enabled ? Color.white.opacity(0.82) : Color.black.opacity(0.03))
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("点击可开关是否挂载 /\(sk.id)")
+                                }
                             }
                         }
                     }
@@ -3502,7 +3996,7 @@ struct SkillPickerView: View {
                             .textSelection(.enabled)
                     }
                 }
-                .padding(9)
+                .padding(8.5)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.black.opacity(0.034)))
             }
@@ -5158,37 +5652,83 @@ if CommandLine.arguments.contains("--self-test") {
     let emptyDesc = skills.filter { $0.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     print("SELF_TEST_OK total=\(skills.count) user_skills=\(nonBuiltin.count) empty_summaries=\(emptyDesc.count) scan_cold_ms=\(coldMs) scan_cached_ms=\(hotMs) custom_mascot=\(MascotSprites.shared.hasCustomMascot) tracks=[\(MascotSprites.shared.trackSummary)]")
     if CommandLine.arguments.contains("--test-optimizer") {
-        let cases = [
-            "我脑子里有个做AI小工具的想法但很乱，帮我理出最核心的MVP切入点、取舍和第一步怎么做",
-            "帮我扒一下最近X上最火的三个AI视频工具各自是怎么做增长的，要真实数据",
-            "这个弹窗还是太丑太死板了，改成苹果极简磨砂风，其他功能别乱动",
-            "用白膜和aigc-2做个5秒角色挥手镜头，先给我看首帧"
+        let cases: [(String, PromptOutputStyle, Set<PromptModifierChip>)] = [
+            ("我脑子里有个做AI小工具的想法但很乱，帮我理出最核心的MVP切入点、取舍和第一步怎么做", .agentContract, []),
+            ("帮我给新产品做一个硅谷风发布片，用我现有的真实页面，不要太AI，配个大片音乐", .agentContract, []),
+            ("这个弹窗向下滑动的时候还是有点卡，查一下原因修好，其他逻辑别动", .agentContract, [.keepLocal]),
+            ("用seed dream和happy wan做个5秒年轻人在阴天窗边抬头看雨停的电影感镜头，先给我看首帧", .agentContract, []),
+            ("用seed dream和happy wan做个5秒年轻人在阴天窗边抬头看雨停的电影感镜头", .modelDirect, [])
         ]
-        for (idx, c) in cases.enumerated() {
+        for (idx, item) in cases.enumerated() {
             let res = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
-                rawInput: c,
+                rawInput: item.0,
                 selectedScene: .auto,
-                chips: [],
+                outputStyle: item.1,
+                chips: item.2,
                 format: .slash,
                 allSkills: skills
             )
-            print("=== CASE \(idx + 1) [\(res.resolvedScene.rawValue)] skills=\(res.matchedSkills.map(\.id)) ===")
+            print("=== CASE \(idx + 1) [\(res.resolvedScene.rawValue) · \(res.polarity.rawValue) · \(res.outputStyle.rawValue)] guards=\(res.guards) skills=\(res.activeSkills.map(\.id)) ===")
             print(res.prompt)
         }
 
+        // Deterministic v2.0 assertions
+        let aigcAgent = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: "用seed dream和happy wan做个5秒角色挥手镜头",
+            selectedScene: .auto,
+            outputStyle: .agentContract,
+            chips: [.englishUI],
+            format: .slash,
+            allSkills: skills
+        )
+        let aigcDirect = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: "用seed dream和happy wan做个5秒角色挥手镜头",
+            selectedScene: .auto,
+            outputStyle: .modelDirect,
+            chips: [],
+            format: .slash,
+            allSkills: skills
+        )
+        let launchRes = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: "帮我给新产品做一个硅谷风发布片",
+            selectedScene: .auto,
+            outputStyle: .agentContract,
+            chips: [],
+            format: .slash,
+            allSkills: skills
+        )
+        guard aigcAgent.resolvedScene == .aigc,
+              aigcAgent.prompt.contains("Seedream 5.0 Pro"),
+              aigcAgent.prompt.contains("HappyWan"),
+              aigcAgent.prompt.contains("纯英文"),
+              aigcDirect.prompt.contains("Stage 1 · Seedream 5.0 Pro"),
+              aigcDirect.prompt.contains("Stage 2 · HappyWan"),
+              launchRes.prompt.contains("style_lookbook.py"),
+              launchRes.prompt.contains("清爽浅白底/毛玻璃 2D") else {
+            print("OPTIMIZER_V2_ASSERTION_FAILED")
+            exit(1)
+        }
+        print("OPTIMIZER_V2_ALL_ASSERTIONS_PASSED")
+
         if CommandLine.arguments.contains("--test-llm") {
             let sem = DispatchSemaphore(value: 0)
-            let sample = "我感觉这个弹窗跳出来的动画太死板了而且有点丑，帮我改得像苹果原生那种很有质感的样子，其他逻辑别动"
-            let local = PromptOptimizerService.shared.buildLocalOptimizedPrompt(rawInput: sample, selectedScene: .auto, chips: [], format: .slash, allSkills: skills)
-            let prefix = local.matchedSkills.isEmpty ? "" : TriggerFormat.slash.format(skills: local.matchedSkills.map(\.id)).trimmingCharacters(in: .whitespaces)
+            let sample = "用seed dream和happy wan做一个5秒潮玩蓝金奶龙在办公桌上揉眼睛打哈欠的镜头，先给我看首帧"
+            let local = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+                rawInput: sample,
+                selectedScene: .auto,
+                outputStyle: .agentContract,
+                chips: [.deAI],
+                format: .slash,
+                allSkills: skills
+            )
+            let prefix = local.activeSkills.isEmpty ? "" : TriggerFormat.slash.format(skills: local.activeSkills.map(\.id)).trimmingCharacters(in: .whitespaces)
             PromptOptimizerService.shared.deepPolishWithLLM(
                 rawInput: sample,
-                scene: local.resolvedScene,
-                matchedSkills: local.matchedSkills,
-                skillPrefix: prefix,
-                localDraft: local.prompt
+                draft: local,
+                chips: [.deAI],
+                skillPrefix: prefix
             ) { result in
-                print("=== LIVE SKILL-DRIVEN LLM REWRITE ===")
+                print("=== LIVE SKILL-DRIVEN LLM REWRITE (v2.0) ===")
                 switch result {
                 case .success(let text): print(text)
                 case .failure(let err): print("ERR:", err.localizedDescription)
@@ -5378,13 +5918,21 @@ if CommandLine.arguments.contains("--self-test") {
 if let idx = CommandLine.arguments.firstIndex(of: "--render-detail-preview"),
    idx + 1 < CommandLine.arguments.count {
     let outPath = CommandLine.arguments[idx + 1]
-    let clicked = CommandLine.arguments.contains("--clicked")
+        let clicked = CommandLine.arguments.contains("--clicked")
+        let optMode = CommandLine.arguments.contains("--optimizer-ui")
+        let directMode = CommandLine.arguments.contains("--direct")
     MainActor.assumeIsolated {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         let store = SkillStore()
+        store.autoAIPolishEnabled = false
         let target = store.allSkills.first(where: { $0.id == "im2-clean-image" }) ?? store.allSkills.first
-        if clicked {
+        if optMode {
+            store.panelMode = .optimizer
+            store.promptOutputStyle = directMode ? .modelDirect : .agentContract
+            store.promptRawInput = "用seed dream和happy wan做个5秒年轻人在阴天窗边抬头看雨停的电影感镜头，先给我看首帧"
+            store.rebuildLocalPromptImmediately()
+        } else if clicked {
             store.inspectedSkill = target
         } else {
             store.hoveredSkill = target
@@ -5396,7 +5944,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-detail-preview"),
 
         let root: AnyView
         let size: NSSize
-        if clicked {
+        if clicked || optMode {
             root = AnyView(
                 SkillPickerView(store: store)
                     .shadow(color: Color.black.opacity(0.14), radius: 18, y: 8)
