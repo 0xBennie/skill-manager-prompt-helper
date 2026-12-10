@@ -1108,16 +1108,8 @@ final class PromptOptimizerService {
         for marker in Self.generatedLeadMarkers {
             if let r = working.range(of: marker) {
                 var after = String(working[r.upperBound...]).trimmingCharacters(in: .whitespaces)
-                // Handle LLM variant like "请按导演分镜流程，采用 Seedream 5.0 Pro（首帧）+ HappyWan（视频生成）双模管线完成一个 5 秒潮玩风镜头：..."
-                if after.hasPrefix("以下") {
-                    if let colon = after.firstIndex(of: "：") {
-                        after = String(after[after.index(after.startIndex, offsetBy: 1)...])
-                        if let c2 = after.firstIndex(of: "：") {
-                            after = String(after[after.index(after: c2)...])
-                        } else {
-                            _ = colon
-                        }
-                    }
+                if after.hasPrefix("以下"), let colon = after.firstIndex(of: "：") {
+                    after = String(after[after.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                 }
                 working = after
                 break
@@ -1145,15 +1137,23 @@ final class PromptOptimizerService {
                 corrections.insert((pair[0], pair[1]), at: 0)
             }
         }
-        var appliedTargets: Set<String> = []
-        for (wrong, fixed) in corrections {
-            // Prevent double-replacing inside an already expanded model name (e.g., "seedream" inside "Seedream 5.0 Pro")
-            if appliedTargets.contains(where: { $0.lowercased().contains(wrong.lowercased()) }) && text.contains(fixed) {
+        for (idx, pair) in corrections.enumerated() {
+            let (wrong, fixed) = pair
+            guard wrong.lowercased() != fixed.lowercased() else {
+                // Exact case-normalization only (e.g. "happywan" -> "HappyWan")
+                if text.range(of: wrong, options: .caseInsensitive) != nil {
+                    text = text.replacingOccurrences(of: wrong, with: fixed, options: .caseInsensitive)
+                }
                 continue
             }
-            if text.range(of: wrong, options: .caseInsensitive) != nil {
+            // Protect already-expanded `fixed` occurrences when `fixed` contains `wrong` (e.g. "Seedream 5.0 Pro" contains "seedream" / "wan3" in "HappyWan (wan3.0-video)")
+            if fixed.lowercased().contains(wrong.lowercased()) {
+                let sentinel = "\u{0007}__SF_FIXED_\(idx)__\u{0007}"
+                let masked = text.replacingOccurrences(of: fixed, with: sentinel, options: .caseInsensitive)
+                let replaced = masked.replacingOccurrences(of: wrong, with: fixed, options: .caseInsensitive)
+                text = replaced.replacingOccurrences(of: sentinel, with: fixed)
+            } else if text.range(of: wrong, options: .caseInsensitive) != nil {
                 text = text.replacingOccurrences(of: wrong, with: fixed, options: .caseInsensitive)
-                appliedTargets.insert(fixed)
             }
         }
 
