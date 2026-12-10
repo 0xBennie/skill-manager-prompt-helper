@@ -1273,7 +1273,7 @@ final class PromptOptimizerService {
         lines.append("运镜与保真硬约束：全程单一连续运镜（locked-off 或从第 0 秒贯穿结尾的极慢单一推/跟拍）；Single continuous unbroken take, preserving natural 35mm film grain, subtle skin pores, and soft optical roll-off from the first frame（防磨皮蜡像化与硬锐边）。")
         for h in expandedHints { lines.append("附加质感约束：\(h)。") }
 
-        return (["双模直出稿", "Seedream 2K首帧", "HappyWan I2V减法", "4:1负补光", "防磨皮锁颗粒"], lines.joined(separator: "\n"))
+        return (["双模直出", "Seedream 2K", "HappyWan I2V", "4:1负补光", "防磨皮颗粒"], lines.joined(separator: "\n"))
     }
 
     func buildLocalOptimizedPrompt(
@@ -3937,12 +3937,16 @@ struct SkillPickerView: View {
                         Text(store.aiPolishedPrompt != nil ? "Skill 精修 · \(result.resolvedScene.rawValue)" : "五维初稿 · \(result.resolvedScene.rawValue)")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(AppleUI.accentBlue)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
 
                         ForEach(result.guards.prefix(3), id: \.self) { g in
                             Text(g)
                                 .font(.system(size: 9, weight: .medium))
                                 .foregroundColor(AppleUI.accentBlue.opacity(0.88))
-                                .padding(.horizontal, 4.5)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(Capsule().fill(AppleUI.accentBlue.opacity(0.09)))
                         }
@@ -3954,7 +3958,9 @@ struct SkillPickerView: View {
                                 Text("精修中")
                                     .font(.system(size: 9.5))
                                     .foregroundColor(AppleUI.tertiaryLabel)
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
 
@@ -3971,6 +3977,7 @@ struct SkillPickerView: View {
                                                 .font(.system(size: 8.5))
                                             Text("/\(sk.id)")
                                                 .font(.system(size: 9.5, design: .monospaced))
+                                                .lineLimit(1)
                                         }
                                         .foregroundColor(enabled ? AppleUI.primaryLabel : AppleUI.tertiaryLabel)
                                         .padding(.horizontal, 5.5)
@@ -3984,6 +3991,7 @@ struct SkillPickerView: View {
                                 }
                             }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
 
                     ScrollView {
