@@ -6081,7 +6081,11 @@ if CommandLine.arguments.contains("--self-test") {
                 }
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + 90)
+            // Spin the main run loop (completion is delivered on the main queue) instead of hard-blocking it.
+            let deadline = Date().addingTimeInterval(100)
+            while sem.wait(timeout: .now()) == .timedOut && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            }
         }
     }
     if CommandLine.arguments.contains("--test-paste") {
