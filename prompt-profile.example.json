@@ -1,22 +1,20 @@
 {
   "voice_corrections": [
+    ["seed dream", "Seedream 5.0 Pro"],
+    ["c dream", "Seedream 5.0 Pro"],
+    ["即梦生图", "Seedream 5.0 Pro"],
+    ["happy wan", "HappyWan"],
+    ["海皮万", "HappyWan"],
+    ["万相", "HappyWan"],
+    ["C Audio", "Seed Audio 1.5"],
     ["色宿", "配色/色值"],
     ["节凑", "节奏"],
     ["白膜", "Blender 白模"]
   ],
   "oral_expansions": [
-    ["太AI", "严禁发光状态圆点药丸、彩色文字外发光与廉价暗黑 HUD 模板，独立大字标题末尾无句号"],
-    ["硅谷风", "采用克制编辑感（Editorial Tech）：干净白底或极浅灰底、几何无衬线字体、大留白与极细分割线"]
+    ["不要太AI", "剥离发光状态圆点药丸（如 ● LIVE）、全大写等宽眉标、赛博斜杠编号（01 //）、紫蓝霓虹渐变与文字外发光，独立大字标题末尾严禁句号"],
+    ["硅谷风", "采用克制编辑感（Editorial Tech）：干净浅白底或极浅暖灰底优先、SF Pro / Inter 紧凑负字距（-0.03em）、大留白与极细分割线"],
+    ["丝滑", "采用 60/120fps 动静极差物理阻尼（expo.out 快速入位 / power3.in 利落收束，零廉价弹簧抖动）"]
   ],
-  "scene_templates": {
-    "launch": {
-      "default_skills": ["apple-product-video"],
-      "constraints": [
-        "16:9 满屏真实产品录屏或前端画面，严禁虚构假 UI 或黑底缩窗 PPT 版式。",
-        "去 AI 味：零发光圆点药丸、零外发光阴影、独立标题无句号。",
-        "交付唯一终版 MP4 并核验首帧封面与音画同步。"
-      ]
-    }
-  },
-  "extra_system_prompt": "优先使用简洁中文结构化表达，输出可直接粘贴给 Codex / Claude Code / Antigravity 执行。"
+  "extra_system_prompt": "优先使用简洁中文结构化表达；按任务四极性自动分流（新建创作过零盲盒闸门，局部小改锁死只改点名项）；AIGC 视频默认采用 Seedream 5.0 Pro 首帧确认 + HappyWan 视频生成双模管线。"
 }
