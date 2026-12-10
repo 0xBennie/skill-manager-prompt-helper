@@ -1202,7 +1202,9 @@ final class PromptOptimizerService {
         if lower.contains("剪辑") || lower.contains("剪紧") || lower.contains("配音") ||
             lower.contains("配乐") || lower.contains("音效") || lower.contains("bgm") ||
             lower.contains("字幕") || lower.contains("调色") || lower.contains("切片") ||
-            lower.contains("访谈") || lower.contains("改片") || lower.contains("seed audio") {
+            lower.contains("访谈") || lower.contains("改片") || lower.contains("seed audio") ||
+            lower.contains("声线") || lower.contains("音色") || lower.contains("女声") || lower.contains("男声") ||
+            lower.contains("的声音") || lower.contains("片段") || lower.contains("旁白") {
             return .editAudio
         }
         if lower.contains("launch") || lower.contains("发布片") || lower.contains("宣传片") ||
@@ -1737,53 +1739,86 @@ final class PromptOptimizerService {
             \(draft.prompt)
             """
 
-            var body: [String: Any] = [
-                "model": model,
-                "messages": [
-                    ["role": "system", "content": systemPrompt],
-                    ["role": "user", "content": userContent]
+            let primaryModel = LocalConfigManager.shared.appConfig.deep_polish_model ?? "gpt-6.2-astra"
+            let fallbackModel = "gpt-6.2-sol"
+
+            func send(model: String, allowFallback: Bool) {
+                var body: [String: Any] = [
+                    "model": model,
+                    "messages": [
+                        ["role": "system", "content": systemPrompt],
+                        ["role": "user", "content": userContent]
+                    ]
                 ]
-            ]
-            if !model.hasPrefix("gpt-5") && !model.hasPrefix("o") {
-                body["temperature"] = 0.25
+                // Only legacy non-reasoning models accept custom temperature; gpt-5/6 & o-series reject it.
+                if model.hasPrefix("gpt-4") || model.hasPrefix("gpt-3") {
+                    body["temperature"] = 0.25
+                }
+
+                guard let url = URL(string: "https://api.openai.com/v1/chat/completions"),
+                      let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return }
+
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 45
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = jsonData
+
+                URLSession.shared.dataTask(with: req) { data, _, error in
+                    func fail(_ msg: String) {
+                        if allowFallback && model != fallbackModel {
+                            send(model: fallbackModel, allowFallback: false)
+                        } else {
+                            DispatchQueue.main.async {
+                                completion(.failure(NSError(domain: "PromptOpt", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])))
+                            }
+                        }
+                    }
+                    if let error = error {
+                        fail(error.localizedDescription)
+                        return
+                    }
+                    guard let data = data,
+                          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        fail("润色响应解析失败")
+                        return
+                    }
+                    if let apiErr = root["error"] as? [String: Any] {
+                        let m = (apiErr["message"] as? String) ?? "未知错误"
+                        fail("\(model)：\(String(m.prefix(80)))")
+                        return
+                    }
+                    guard let choices = root["choices"] as? [[String: Any]],
+                          let msg = choices.first?["message"] as? [String: Any] else {
+                        fail("润色响应解析失败")
+                        return
+                    }
+                    var content: String = ""
+                    if let s = msg["content"] as? String {
+                        content = s
+                    } else if let parts = msg["content"] as? [[String: Any]] {
+                        content = parts.compactMap { $0["text"] as? String }.joined()
+                    }
+                    content = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !content.isEmpty else {
+                        fail("模型返回为空")
+                        return
+                    }
+                    if content.hasPrefix("```") {
+                        let lines = content.components(separatedBy: .newlines)
+                        if lines.count >= 3 {
+                            content = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    let finalContent = content
+                    DispatchQueue.main.async {
+                        completion(.success(finalContent))
+                    }
+                }.resume()
             }
 
-            guard let url = URL(string: "https://api.openai.com/v1/chat/completions"),
-                  let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return }
-
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 25
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = jsonData
-
-            URLSession.shared.dataTask(with: req) { data, _, error in
-                if let error = error {
-                    DispatchQueue.main.async { completion(.failure(error)) }
-                    return
-                }
-                guard let data = data,
-                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let choices = root["choices"] as? [[String: Any]],
-                      let msg = choices.first?["message"] as? [String: Any],
-                      var content = msg["content"] as? String else {
-                    DispatchQueue.main.async {
-                        completion(.failure(NSError(domain: "PromptOpt", code: 3, userInfo: [NSLocalizedDescriptionKey: "润色响应解析失败"])))
-                    }
-                    return
-                }
-                content = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if content.hasPrefix("```") {
-                    let lines = content.components(separatedBy: .newlines)
-                    if lines.count >= 3 {
-                        content = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                }
-                DispatchQueue.main.async {
-                    completion(.success(content))
-                }
-            }.resume()
+            send(model: primaryModel, allowFallback: true)
         }
     }
 }
