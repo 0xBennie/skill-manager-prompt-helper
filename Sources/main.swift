@@ -1723,7 +1723,7 @@ final class PromptOptimizerService {
             \(antiBloatRule)
             """
 
-            let model = LocalConfigManager.shared.appConfig.deep_polish_model ?? "gpt-5.4-mini"
+            let model = LocalConfigManager.shared.appConfig.deep_polish_model ?? "gpt-6.2-astra"
             let hintsBlock = expandedHints.isEmpty ? "无" : expandedHints.joined(separator: "；")
             let userContent = """
             任务赛道：\(draft.resolvedScene.rawValue)
