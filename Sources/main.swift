@@ -1031,8 +1031,9 @@ final class PromptOptimizerService {
                     extractedCore = body.trimmingCharacters(in: .whitespaces)
                 } else if !line.hasPrefix("【") && !line.hasPrefix("电影光学") && !line.hasPrefix("光影与材质")
                             && !line.hasPrefix("版式文字") && !line.hasPrefix("去 AI 味") && !line.hasPrefix("风格强化")
-                            && !line.hasPrefix("@Image ") && !line.hasPrefix("顺时动作因果链") && !line.hasPrefix("- 0.0")
-                            && !line.hasPrefix("- 1.5") && !line.hasPrefix("- 3.5") && !line.hasPrefix("运镜与保真")
+                            && !line.hasPrefix("@Image ") && !line.hasPrefix("顺时动作因果链")
+                            && line.range(of: #"^-\s*\d+\.\d+–"#, options: .regularExpression) == nil
+                            && !line.hasPrefix("运镜与保真")
                             && !line.hasPrefix("附加质感约束") {
                     userExtras.append(line)
                 }
@@ -1179,16 +1180,57 @@ final class PromptOptimizerService {
         return (text, Array(hints.prefix(3)), unwrapped.wasAlreadyOptimized)
     }
 
+    private func hasWord(_ lower: String, _ word: String) -> Bool {
+        lower.range(of: #"(?<![a-z0-9])\#(word)(?![a-z0-9])"#, options: .regularExpression) != nil
+    }
+
+    private func extractDurationSeconds(_ text: String) -> Double? {
+        if let r = text.range(of: #"(\d+(?:\.\d+)?)\s*(?:秒|s\b)"#, options: [.regularExpression, .caseInsensitive]) {
+            let match = String(text[r])
+            let numStr = match.replacingOccurrences(of: #"[^\d\.]"#, with: "", options: .regularExpression)
+            if let v = Double(numStr), v >= 2.0 && v <= 45.0 { return v }
+        }
+        return nil
+    }
+
+    /// Distinguishes meta/requirement/workflow/system-design requests (e.g. "帮我做一个模型分级选择，不要固定seedream，善用nanobanana和gpt") from object-level shot generation!
+    func isMetaRequirementRequest(_ lower: String) -> Bool {
+        let metaCues = [
+            "分级", "我可以选", "可选", "根据不同需求", "不同需求", "不是固定", "不要固定", "别固定",
+            "善用", "不要浪费", "不浪费", "选型", "模型路由", "路由", "工作流", "流程", "规则",
+            "架构", "策略", "功能", "方案", "需求", "配置", "开关", "提示词优化", "优化我的prompt",
+            "优化一下prompt", "全部的prompt", "做一个系统", "做一个工具", "分级吧", "帮我选模型"
+        ]
+        let concreteShotCues = [
+            "特写", "微距", "俯拍", "仰拍", "推近", "拉远", "跟拍", "运镜", "首尾帧",
+            "揉眼", "挥手", "打哈欠", "跺脚", "抬头看", "端起", "喝茶", "奔跑", "转身",
+            "人物短片", "短剧", "白模", "海报", "主图", "封面", "全景图", "汇总图"
+        ]
+        let metaScore = metaCues.filter { lower.contains($0) }.count
+        let shotScore = concreteShotCues.filter { lower.contains($0) }.count
+        if metaScore >= 2 && shotScore == 0 { return true }
+        if metaScore >= 1 && (lower.contains("api") || lower.contains("模型") || lower.contains("prompt")) && shotScore == 0 {
+            return true
+        }
+        return false
+    }
+
     func detectScene(for text: String) -> PromptScene {
         let lower = text.lowercased()
         if lower.isEmpty { return .daily }
+
+        // 0. Meta-requirement / workflow / model-tiering design ALWAYS takes precedence over raw model-name keywords!
+        if isMetaRequirementRequest(lower) {
+            let isPureEngineering = lower.contains("代码") || lower.contains("swift") || lower.contains("react")
+                || lower.contains("弹窗") || lower.contains("报错") || lower.contains("重构")
+            return isPureEngineering ? .code : .daily
+        }
 
         if lower.contains("seedream") || lower.contains("happywan") || lower.contains("magi") ||
             lower.contains("图生视频") || lower.contains("首帧") || lower.contains("尾帧") ||
             lower.contains("短剧") || lower.contains("分镜") || lower.contains("白模") ||
             lower.contains("镜头") || lower.contains("kalshi") || lower.contains("人物短片") ||
-            lower.contains("i2v") || lower.contains("r2v") || lower.contains("omni") {
-            // Distinguish pure static poster/image requests using Seedream from video shots
+            hasWord(lower, "i2v") || hasWord(lower, "r2v") || hasWord(lower, "omni") {
             let isPureImage = (lower.contains("海报") || lower.contains("主图") || lower.contains("封面") || lower.contains("信息图") || lower.contains("全景图") || lower.contains("汇总图"))
                 && !lower.contains("视频") && !lower.contains("镜头") && !lower.contains("happywan") && !lower.contains("动起来")
             return isPureImage ? .image : .aigc
@@ -1200,14 +1242,14 @@ final class PromptOptimizerService {
             return .research
         }
         if lower.contains("剪辑") || lower.contains("剪紧") || lower.contains("配音") ||
-            lower.contains("配乐") || lower.contains("音效") || lower.contains("bgm") ||
+            lower.contains("配乐") || lower.contains("音效") || hasWord(lower, "bgm") ||
             lower.contains("字幕") || lower.contains("调色") || lower.contains("切片") ||
             lower.contains("访谈") || lower.contains("改片") || lower.contains("seed audio") ||
             lower.contains("声线") || lower.contains("音色") || lower.contains("女声") || lower.contains("男声") ||
             lower.contains("的声音") || lower.contains("片段") || lower.contains("旁白") {
             return .editAudio
         }
-        if lower.contains("launch") || lower.contains("发布片") || lower.contains("宣传片") ||
+        if hasWord(lower, "launch") || lower.contains("发布片") || lower.contains("宣传片") ||
             lower.contains("产品视频") || lower.contains("fomo") || lower.contains("plasma") ||
             lower.contains("功能演示") || lower.contains("hyperframes") || lower.contains("openfilm") {
             return .launch
@@ -1218,16 +1260,16 @@ final class PromptOptimizerService {
             return .image
         }
         if lower.contains("推文") || lower.contains("文案") || lower.contains("写一") ||
-            lower.contains("汇报") || lower.contains("邮件") || lower.contains("ppt") ||
+            lower.contains("汇报") || lower.contains("邮件") || hasWord(lower, "ppt") ||
             lower.contains("slides") || lower.contains("文档") || lower.contains("报告") ||
             lower.contains("改写") || lower.contains("润色文") {
             return .writing
         }
         if lower.contains("代码") || lower.contains("插件") || lower.contains("界面") ||
-            lower.contains("ui") || lower.contains("前端") || lower.contains("弹窗") ||
-            lower.contains("bug") || lower.contains("报错") || lower.contains("重构") ||
+            hasWord(lower, "ui") || lower.contains("前端") || lower.contains("弹窗") ||
+            hasWord(lower, "bug") || lower.contains("报错") || lower.contains("重构") ||
             lower.contains("github") || lower.contains("swift") || lower.contains("react") ||
-            lower.contains("api") || lower.contains("太丑") || lower.contains("有点卡") ||
+            hasWord(lower, "api") || lower.contains("太丑") || lower.contains("有点卡") ||
             lower.contains("不丝滑") || lower.contains("复制不") {
             return .code
         }
@@ -1265,7 +1307,7 @@ final class PromptOptimizerService {
             return "若当前会话尚未附带上述参考素材/目标文件路径，请先提示我补充或定位工作区对应文件，严禁脱离真实参考凭空脑补。"
         }
         if polarity == .create && (scene == .launch || scene == .aigc) {
-            let hasDuration = lower.contains("秒") || lower.contains("s") || lower.contains("分钟")
+            let hasDuration = extractDurationSeconds(cleanedText) != nil || lower.contains("分钟")
             let hasRatio = lower.contains("16:9") || lower.contains("9:16") || lower.contains("竖屏") || lower.contains("横屏") || lower.contains("1:1")
             if !hasDuration || !hasRatio {
                 return "正式生成或写全量代码前，若时长、画幅（默认 16:9）或核心情绪基调尚需拍板，请先用 ≤4 行的确认卡（含你的首推默认值）与我对齐一次。"
@@ -1299,7 +1341,7 @@ final class PromptOptimizerService {
         // 2. Domain-curated orchestration routing
         switch scene {
         case .launch:
-            if lower.contains("fomo") || lower.contains("leo") || lower.contains("60") || lower.contains("丝滑") {
+            if lower.contains("fomo") || hasWord(lower, "leo") || lower.contains("60fps") || lower.contains("60帧") || lower.contains("丝滑") {
                 pick("leo-fomo-digital-motion")
             } else if lower.contains("plasma") || lower.contains("实拍蒙太奇") {
                 pick("plasma-cinema-launch")
@@ -1359,32 +1401,32 @@ final class PromptOptimizerService {
             if lower.contains("复刻") && (lower.contains("网页") || lower.contains("动画") || lower.contains("交互")) {
                 pick("reanimate")
             }
-            if lower.contains("ui") || lower.contains("界面") || lower.contains("弹窗") || lower.contains("丑") || lower.contains("苹果") || lower.contains("美观") {
+            if hasWord(lower, "ui") || lower.contains("界面") || lower.contains("弹窗") || lower.contains("丑") || lower.contains("苹果") || lower.contains("美观") {
                 pick("design")
             }
             if lower.contains("动画") || lower.contains("动效") || lower.contains("死板") || lower.contains("互动") {
                 pick("disney-animation-rule-skill")
             }
-            if lower.contains("过渡") || lower.contains("css") { pick("transitions-dev") }
+            if lower.contains("过渡") || hasWord(lower, "css") { pick("transitions-dev") }
             if lower.contains("浏览器") || lower.contains("网页") && polarity == .debug { pick("chrome-devtools") }
-            if lower.contains("ci") || lower.contains("actions") { pick("gh-fix-ci") }
-            if lower.contains("lcp") || lower.contains("加载慢") { pick("debug-optimize-lcp") }
+            if hasWord(lower, "ci") || lower.contains("github actions") { pick("gh-fix-ci") }
+            if hasWord(lower, "lcp") || lower.contains("加载慢") { pick("debug-optimize-lcp") }
             if lower.contains("安全") { pick("security-best-practices") }
         case .research:
             if lower.contains("视频") || lower.contains("参考片") || lower.contains("拆解") || lower.contains("分镜") {
                 pick("dsh-video-storyboard")
             }
-            if lower.contains("x上") || lower.contains("twitter") || lower.contains("推文") || lower.contains("kol") {
+            if lower.contains("x上") || lower.contains("twitter") || lower.contains("推文") || hasWord(lower, "kol") {
                 pick("opentwitter")
             }
         case .writing:
-            if lower.contains("ppt") || lower.contains("演示") || lower.contains("slides") { pick("gslides") }
-            if lower.contains("doc") || lower.contains("google 文档") { pick("gdocs") }
+            if hasWord(lower, "ppt") || lower.contains("演示") || lower.contains("slides") { pick("gslides") }
+            if hasWord(lower, "doc") || lower.contains("google 文档") { pick("gdocs") }
             if lower.contains("邮件") || lower.contains("gmail") { pick("gmail") }
             if lower.contains("对白") || lower.contains("台词") { pick("dialogue") }
             if lower.contains("剧本") || lower.contains("故事") { pick("screenwriting-story-craft") }
         case .daily, .auto:
-            if lower.contains("需求") || lower.contains("理清") || lower.contains("方案") || lower.contains("想法") {
+            if lower.contains("需求") || lower.contains("理清") || lower.contains("方案") || lower.contains("想法") || isMetaRequirementRequest(lower) {
                 pick("requirement-brief-builder")
             }
         }
@@ -1446,16 +1488,30 @@ final class PromptOptimizerService {
         }
     }
 
-    /// Builds a direct two-stage Seedream 5.0 Pro + HappyWan model-ready prompt draft when `.modelDirect` is active!
+    /// Builds a direct two-stage Seedream 5.0 Pro + HappyWan model-ready prompt draft when `.modelDirect` is active on a genuine visual shot!
     private func buildModelDirectDraft(
         cleaned: String,
         scene: PromptScene,
         expandedHints: [String],
         chips: Set<PromptModifierChip>
     ) -> (guards: [String], prompt: String) {
-        let coreSubject = cleaned.replacingOccurrences(of: "先给我看首帧", with: "")
+        // Strip meta operation instructions ("用 Seedream 和 HappyWan 做个 5 秒", "先给我看首帧") so only pure visual subject enters model prompts
+        var coreSubject = cleaned
+            .replacingOccurrences(of: #"(?:帮我|给我|请)?用\s*(?:Seedream(?:\s*5\.0\s*Pro)?|HappyWan|MAGI-2|Nano Banana|GPT(?:\s*Image)?)(?:\s*[和与+＋/、]\s*(?:Seedream(?:\s*5\.0\s*Pro)?|HappyWan|MAGI-2|Nano Banana|GPT(?:\s*Image)?))*\s*(?:做个|做一个|生成个|生成一个|拍个|拍一个)?"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"\d+(?:\.\d+)?\s*(?:秒|s)\s*(?:的)?"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "先给我看首帧", with: "")
             .replacingOccurrences(of: "先把首帧弄出来给我看", with: "")
+            .replacingOccurrences(of: "的电影感镜头", with: "")
+            .replacingOccurrences(of: "的镜头", with: "")
             .trimmingCharacters(in: CharacterSet(charactersIn: " ，,。；;"))
+        if coreSubject.isEmpty { coreSubject = cleaned }
+
+        let dur = extractDurationSeconds(cleaned) ?? 5.0
+        let t1 = String(format: "%.1f", dur * 0.30)
+        let t2 = String(format: "%.1f", dur * 0.72)
+        let tEnd = String(format: "%.1f", dur)
+
+        let uniqueHints = expandedHints.filter { !$0.contains("4:1") && !$0.contains("负补光") }
 
         if scene == .image {
             var lines: [String] = []
@@ -1467,26 +1523,26 @@ final class PromptOptimizerService {
             } else {
                 lines.append("去 AI 味红线：严禁发光圆点状态药丸（● LIVE）、赛博斜杠编号（01 //）、彩色胶囊套框与文字外发光，独立标题末尾无句号。")
             }
-            for h in expandedHints { lines.append("风格强化：\(h)。") }
+            for h in uniqueHints { lines.append("风格强化：\(h)。") }
             return (["模型直出", "Seedream 2K", "9槽位减法", "去AI味"], lines.joined(separator: "\n"))
         }
 
-        // Default `.modelDirect` for AIGC / Video: Dual-Stage Seedream 5.0 Pro Keyframe + HappyWan I2V Motion Prompt!
+        // Dual-Stage Seedream 5.0 Pro Keyframe + HappyWan I2V Motion Prompt with dynamic duration!
         var lines: [String] = []
         lines.append("【Stage 1 · Seedream 5.0 Pro 首帧生图稿 (seedream-5-0-pro · 原生 2560×1440 2K 16:9)】")
         lines.append("画面与起动蓄势：\(coreSubject)。锁定动作即将发生前 0.1s 的蓄势起动姿态（严禁把动作提前做完或摆呆板正面营业假笑），角色视线真实落向互动目标/道具；若含随镜运动品牌 Logo 直接在首帧画准字形与位置。")
         lines.append("电影光学（防假脸铁律）：单一物理有源主光 + 4:1~6:1 强负补光暗部自然滚降（若有室内白昼窗户，窗外高光保持 +2.5 档柔白过曝，禁窗内外双清金光假 HDR），保留柔和 35mm 胶片颗粒与真实表面微纹理。")
         lines.append("")
-        lines.append("【Stage 2 · HappyWan 视频生成稿 (Qwen MaaS: happywan · 1080P I2V 增量写法)】")
+        lines.append("【Stage 2 · HappyWan 视频生成稿 (Qwen MaaS: happywan · 1080P I2V · \(tEnd)s)】")
         lines.append("@Image 1 is the first frame locking character appearance, environment layout, and lighting.")
         lines.append("顺时动作因果链（删掉首帧静态复述，严控 80–130 词）：")
-        lines.append("- 0.0–1.5s（起态→触发）：从首帧蓄势姿态平滑起动，明确施力部位与画面左右方位（frame left / frame right），完成核心触发接触：\(coreSubject)；")
-        lines.append("- 1.5–3.5s（物理与神态耦合响应）：呈现接触后的主动作峰值及衣料/发丝/光影/眼神呼吸的自然从属物理响应，不中途突变机位；")
-        lines.append("- 3.5–5.0s（稳定落定余量）：动作自然收束落定在清晰的剪出帧真值（Ending Truth），预留 ≥0.5s 剪辑余量。")
+        lines.append("- 0.0–\(t1)s（起态→触发）：从首帧蓄势姿态平滑起动，明确施力部位与画面左右方位（frame left / frame right），完成核心触发接触：\(coreSubject)；")
+        lines.append("- \(t1)–\(t2)s（物理与神态耦合响应）：呈现接触后的主动作峰值及衣料/发丝/光影/眼神呼吸的自然从属物理响应，不中途突变机位；")
+        lines.append("- \(t2)–\(tEnd)s（稳定落定余量）：动作自然收束落定在清晰的剪出帧真值（Ending Truth），预留 ≥0.5s 剪辑余量。")
         lines.append("运镜与保真硬约束：全程单一连续运镜（locked-off 或从第 0 秒贯穿结尾的极慢单一推/跟拍）；Single continuous unbroken take, preserving natural 35mm film grain, subtle skin pores, and soft optical roll-off from the first frame（防磨皮蜡像化与硬锐边）。")
-        for h in expandedHints { lines.append("附加质感约束：\(h)。") }
+        for h in uniqueHints { lines.append("附加质感约束：\(h)。") }
 
-        return (["双模直出", "Seedream 2K", "HappyWan I2V", "4:1负补光", "防磨皮颗粒"], lines.joined(separator: "\n"))
+        return (["双模直出", "Seedream 2K", "HappyWan I2V", "4:1负补光"], lines.joined(separator: "\n"))
     }
 
     func buildLocalOptimizedPrompt(
@@ -1519,15 +1575,18 @@ final class PromptOptimizerService {
         let lookup = skillsByID ?? Dictionary(uniqueKeysWithValues: allSkills.map { ($0.id, $0) })
         let matched = matchSpecializedSkills(for: cleaned, scene: scene, polarity: polarity, allSkills: allSkills, byID: lookup)
         let activeSkills = matched.filter { !excludedSkillIDs.contains($0.id) }
+        let isMetaReq = isMetaRequirementRequest(cleaned.lowercased())
 
-        if outputStyle == .modelDirect && (scene == .aigc || scene == .image || scene == .launch) {
+        // Safety Guard: NEVER turn a meta requirement / feature / workflow request into a camera shot even if user left `模型直出` toggled ON!
+        let effectiveDirect = (outputStyle == .modelDirect) && (scene == .aigc || scene == .image || scene == .launch) && !isMetaReq
+        if effectiveDirect {
             let direct = buildModelDirectDraft(cleaned: cleaned, scene: scene, expandedHints: expandedHints, chips: chips)
             var g = direct.guards
             if wasAlreadyOptimized { g.insert("幂等防膨胀", at: 0) }
             return CompiledPromptDraft(
                 resolvedScene: scene,
                 polarity: polarity,
-                outputStyle: outputStyle,
+                outputStyle: .modelDirect,
                 matchedSkills: matched,
                 activeSkills: activeSkills,
                 guards: g,
@@ -1540,10 +1599,13 @@ final class PromptOptimizerService {
         let rewrittenLead = polishColloquialOpening(cleaned, scene: scene, polarity: polarity)
 
         var specs: [String] = []
-        var guards: [String] = [polarity.rawValue]
+        var guards: [String] = isMetaReq ? ["需求规格"] : [polarity.rawValue]
+        if outputStyle == .modelDirect && !effectiveDirect {
+            guards.append("自动切Agent")
+        }
 
         // 1. Polarity-specific execution boundary first!
-        if polarity == .revise {
+        if polarity == .revise && !isMetaReq {
             specs.append("局部微创锁（refine_existing）：只修改本次明确点名的目标项，严禁擅自改动其余已正常工作的代码、已成立的镜头时间轴、配色或推倒重做")
             guards.append("局部微创锁")
         } else if polarity == .debug {
@@ -1555,15 +1617,22 @@ final class PromptOptimizerService {
         }
 
         for hint in expandedHints {
+            if scene == .aigc && (hint.contains("4:1") || hint.contains("负补光")) { continue }
             specs.append(hint)
         }
 
         // 2. High-signal domain engineering & anti-pitfall contracts
         switch scene {
         case .daily, .auto:
-            specs.append("结论先行：首段直接给出你的核心判断与首推方案，随后用精炼要点列出关键取舍（Trade-offs）、潜在坑点与立刻能执行的第一步")
-            specs.append("拒绝正确的废话与填空模板：若缺少决定走向的输入，在开头用 ≤4 行确认卡（附默认推荐项）提问对齐")
-            guards.append("结论先行")
+            if isMetaReq {
+                specs.append("需求结构化拆解：围绕我的真实诉求，按『核心目标 → 维度/分级规则（含默认推荐与手动可选）→ 已有资源/API 善用策略 → 兼容边界』给出清晰可执行方案，严禁把我的显式诉求覆盖回单一写死模板")
+                specs.append("交付与对齐：先呈现简洁方案对照表与关键取舍（Trade-offs），若存在会实质改变架构的缺口，用 ≤4 行确认卡（附推荐默认值）向我确认后直接落地并验证")
+                guards.append("用户意图优先")
+            } else {
+                specs.append("结论先行：首段直接给出你的核心判断与首推方案，随后用精炼要点列出关键取舍（Trade-offs）、潜在坑点与立刻能执行的第一步")
+                specs.append("拒绝正确的废话与填空模板：若缺少决定走向的输入，在开头用 ≤4 行确认卡（附默认推荐项）提问对齐")
+                guards.append("结论先行")
+            }
         case .code:
             if polarity != .debug {
                 specs.append("先查现有代码结构与调用链再动手，100% 复用当前技术栈，不引入冗余依赖或破坏既有接口")
@@ -1691,22 +1760,25 @@ final class PromptOptimizerService {
             let optimizerSkill = self.promptOptimizerSkillBody
             let chipList = chips.map(\.rawValue).sorted().joined(separator: "、")
             let outputModeInstruction: String = {
-                if draft.outputStyle == .modelDirect && (draft.resolvedScene == .aigc || draft.resolvedScene == .image || draft.resolvedScene == .launch) {
+                let isMetaReq = self.isMetaRequirementRequest(cleanedInput.lowercased())
+                if draft.outputStyle == .modelDirect && !isMetaReq && (draft.resolvedScene == .aigc || draft.resolvedScene == .image || draft.resolvedScene == .launch) {
                     if draft.resolvedScene == .image {
-                        return "当前为【模型直出稿】模式：请直接输出一段可直接喂给 `Seedream 5.0 Pro` (`seedream-5-0-pro`，原生 2K) 的高纯度生图提示词（含主体构图、单一有源光路与真实微纹理、紧凑留白排版与去 AI 味红线），删除 8K/masterpiece 等无效生图废词，不要写发给 Agent 的流程客套话。"
+                        return "当前为【模型直出稿】模式：请直接输出一段可直接喂给生图模型的纯净提示词（含主体构图、单一有源光路与真实微纹理、紧凑留白排版与去 AI 味红线），剥离『用某模型做』『先给我看』等操作元话语与 8K/masterpiece 等废词。若用户原话实际是在提产品/功能/工作流需求而非画具体画面，严禁脑补画面，请自动改按【Agent 需求执行指令】输出！"
                     }
                     return """
-                    当前为【模型直出稿（Seedream 首帧 + HappyWan 视频双联稿）】模式：请把用户的口语画面直接编译为两段可即拷即用的模型提示词（严禁任何填空占位符，删净 8K/cinematic/masterpiece/no blur 等 6 类空话）：
-                    1) `【Stage 1 · Seedream 5.0 Pro 首帧生图稿 (seedream-5-0-pro · 2K 16:9)】`：具体写出主体材质外观、动作发生前 0.1s 的起动蓄势姿态与真实视线落点、空间前后景层次、单一物理有源主光 + 4:1 负补光暗部滚降（室内窗外 +2.5 档柔白过曝，禁金光假 HDR 与营业假笑）与 35mm 胶片微纹理。
-                    2) `【Stage 2 · HappyWan 视频生成稿 (Qwen MaaS: happywan · 1080P I2V)】`：首行写 `@Image 1 is the first frame locking character appearance, environment, and lighting.`；随后用高密度英文（附简短中文分拍说明，英文主体严控 85–130 词，绝不重复描述首帧已有的静态外貌背景）按时间分拍写清 `起态 → 施力/接触触发 → 主动作与衣发/光影/表情物理耦合响应 → 稳定末态（Ending Truth）`，方位统一用 `frame left / frame right`，全程锁定单一连续运镜，末尾锁死 `Single continuous unbroken take, preserving natural 35mm film grain, subtle skin pores, and soft optical roll-off from the first frame.`
+                    当前为【模型直出稿（首帧 + 视频双联稿）】模式（仅当用户输入明确描述具体画面/镜头时生效；若用户原话实际是产品/工作流/模型分级需求，严禁脑补摄影镜头，请立即自动改按【Agent 需求执行指令】输出！）：
+                    - 剥离一切『用某模型做』『先给我看首帧』等操作说明与 8K/cinematic/masterpiece/no blur 等 6 类空话，按用户原话真实时长切分：
+                    1) `【Stage 1 · 首帧生图稿 (2K 16:9)】`：具体写出主体材质外观、动作发生前 0.1s 的起动蓄势姿态与真实视线落点、空间前后景层次、单一物理有源主光 + 4:1 负补光暗部滚降与 35mm 胶片微纹理。
+                    2) `【Stage 2 · 视频生成稿 (1080P I2V)】`：首行写 `@Image 1 is the first frame locking character appearance, environment, and lighting.`；随后用高密度英文（85–130 词，绝不重复描述首帧静态外观）按真实时长分拍写清 `起态 → 触发 → 耦合响应 → 稳定末态`，方位用 `frame left / frame right`，单一连续运镜，末尾锁 `Single continuous unbroken take, preserving natural 35mm film grain.`
                     """
                 } else {
                     return """
                     当前为【Agent 执行契约 Prompt】模式：
-                    - 若已给定技能路由前缀 `\(skillPrefix)`，必须原样保留在第一行（为空则不加）。
-                    - 必须严格遵守任务极性 `\(draft.polarity.rawValue)`（若是『局部微创』严禁塞入新建整片重做流程；若是『新建创作』的视频/视觉任务必须保留零盲盒确认闸门；AIGC 视频任务必须锁定 `Seedream 5.0 Pro` 首帧确认 → `HappyWan` Qwen MaaS 生成视频的默认双模路由，绝不写成旧的 GPT Image 或 MAGI-2，除非用户原话点名要旧模型）。
-                    - 必须 100% 落实用户显式勾选的修饰开关：`\(chipList.isEmpty ? "无额外开关" : chipList)`。
-                    - 直接输出最终可直接粘贴发送给 AI Agent 的成品中文 Prompt 正文（自然犀利的重写目标段 + 3–5 条高含金量边界与验收条件），不要包裹 ``` 代码块，不要任何前后解释语，绝对禁止出现 `[填写...]` 占位符。
+                    - 【用户原话主权最高】：你必须先独立读懂用户的真实核心意图！若用户是在提产品需求、工作流优化、模型分级选型或善用已有 API（如 Nano Banana / GPT 等），严禁被任何旧默认模板绑架，严禁反向写死用户明确反对的单一模型，更严禁脑补摄影镜头！
+                    - 针对需求/方案类输入：按『1 句核心目标 + 3–4 条结构化功能/分级/资源利用拆解 + 兼容边界 + 交付物与验收标准』精炼重写。
+                    - 针对实际开发/创作/局部修改输入：严格遵守任务极性 `\(draft.polarity.rawValue)` 与用户显式勾选的修饰开关：`\(chipList.isEmpty ? "无额外开关" : chipList)`。
+                    - 若已给定技能路由前缀 `\(skillPrefix)` 且与真实意图相符，保留在第一行（若路由明显误判则不强挂）。
+                    - 直接输出最终可直接粘贴发送给 AI Agent 的成品中文 Prompt 正文，不要包裹 ``` 代码块，不要任何前后解释语，绝对禁止 `[填写...]` 占位符。
                     """
                 }
             }()
@@ -3882,17 +3954,19 @@ struct SkillPickerView: View {
     }
 
     private var spotlightSearchBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 5.5) {
             Image(systemName: store.panelMode == .online ? "globe" : (store.panelMode == .optimizer ? "wand.and.stars" : "magnifyingglass"))
-                .font(.system(size: 13.5, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundColor(store.panelMode == .local ? AppleUI.tertiaryLabel : AppleUI.accentBlue)
 
             if store.panelMode == .optimizer {
-                Text("Prompt 工坊")
+                Text("Prompt")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(AppleUI.primaryLabel)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
-                // Dual Output Target Switch: Agent Contract vs Seedream+HappyWan Direct Model Prompt
+                // Dual Output Target Switch: strictly single-line Apple HIG segmented control
                 HStack(spacing: 1) {
                     ForEach(PromptOutputStyle.allCases) { st in
                         let sel = store.promptOutputStyle == st
@@ -3900,7 +3974,9 @@ struct SkillPickerView: View {
                             Text(st == .agentContract ? "Agent指令" : "模型直出")
                                 .font(.system(size: 10, weight: sel ? .semibold : .regular))
                                 .foregroundColor(sel ? AppleUI.primaryLabel : AppleUI.tertiaryLabel)
-                                .padding(.horizontal, 6.5)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
                                 .background(
                                     RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -3913,7 +3989,8 @@ struct SkillPickerView: View {
                 }
                 .padding(2)
                 .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(Color.black.opacity(0.055)))
-                .help("Agent指令：发给 Claude/Codex/Antigravity 统筹执行；模型直出：直接生成 Seedream 首帧 + HappyWan 视频双联提示词")
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Agent指令：发给 Claude/Codex/Antigravity 执行；模型直出：仅对具体画面/镜头生成首帧+视频双联提示词（需求类会自动切回 Agent指令）")
 
                 Spacer(minLength: 2)
 
@@ -6054,27 +6131,38 @@ if CommandLine.arguments.contains("--self-test") {
             print("IDEMPOTENCE_TEST_FAILED")
             exit(1)
         }
+        // Meta-Requirement Guard Test: even when outputStyle == .modelDirect, a model-tiering requirement MUST route to .daily (NOT .aigc) and NEVER hallucinate a camera shot!
+        let reqSample = "但是也需要帮我做一个分级吧 我可以选 根据不同需求的视频内容 选择目前的模型来制作 视频和图片 都需要 也不是固定 seedream/什么的 我有的 api 就是 nanobanana 和 gpt 这几个要善用一下 不要浪费"
+        let reqCompiled = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
+            rawInput: reqSample,
+            selectedScene: .auto,
+            outputStyle: .modelDirect,
+            chips: [],
+            format: .slash,
+            allSkills: skills
+        )
+        print("META_REQ_TEST scene=\(reqCompiled.resolvedScene.rawValue) guards=\(reqCompiled.guards) hasStage1=\(reqCompiled.prompt.contains("Stage 1"))")
+        guard reqCompiled.resolvedScene == .daily,
+              !reqCompiled.prompt.contains("Stage 1"),
+              reqCompiled.guards.contains("需求规格"),
+              reqCompiled.guards.contains("自动切Agent") else {
+            print("META_REQ_TEST_FAILED")
+            exit(1)
+        }
         print("OPTIMIZER_V2_ALL_ASSERTIONS_PASSED")
 
         if CommandLine.arguments.contains("--test-llm") {
             let sem = DispatchSemaphore(value: 0)
-            let sample = "用seed dream和happy wan做一个5秒潮玩蓝金奶龙在办公桌上揉眼睛打哈欠的镜头，先给我看首帧"
-            let local = PromptOptimizerService.shared.buildLocalOptimizedPrompt(
-                rawInput: sample,
-                selectedScene: .auto,
-                outputStyle: .agentContract,
-                chips: [.deAI],
-                format: .slash,
-                allSkills: skills
-            )
+            let sample = reqSample
+            let local = reqCompiled
             let prefix = local.activeSkills.isEmpty ? "" : TriggerFormat.slash.format(skills: local.activeSkills.map(\.id)).trimmingCharacters(in: .whitespaces)
             PromptOptimizerService.shared.deepPolishWithLLM(
                 rawInput: sample,
                 draft: local,
-                chips: [.deAI],
+                chips: [],
                 skillPrefix: prefix
             ) { result in
-                print("=== LIVE SKILL-DRIVEN LLM REWRITE (v2.0) ===")
+                print("=== LIVE SKILL-DRIVEN LLM REWRITE (v3.0 Requirement Prompt) ===")
                 switch result {
                 case .success(let text): print(text)
                 case .failure(let err): print("ERR:", err.localizedDescription)
@@ -6249,7 +6337,7 @@ if CommandLine.arguments.contains("--self-test") {
             store.petAnimator.edgePeekProgress = 1.0
             let leftSample = DisneyPetRig.evaluate(now: now + 10, pet: store.petAnimator)
             let natOK = AppDelegate.isNaturalLanguageClipboardCandidate("帮我把这个页面的按钮动效改得像苹果原生一样丝滑，不要乱改其他地方")
-            let urlRejected = !AppDelegate.isNaturalLanguageClipboardCandidate("https://github.com/0xBennie/skill-manager-prompt-helper")
+            let urlRejected = !AppDelegate.isNaturalLanguageClipboardCandidate("https://github.com/example/demo-repo")
             store.offerClipboardForOptimizer("测试剪贴板接活")
             let bubbleOK = (store.petAnimator.activeBubbleText == "✦ 点我转高精 Prompt")
 
