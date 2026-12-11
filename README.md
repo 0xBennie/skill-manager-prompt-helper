@@ -1,76 +1,57 @@
-# 个人 Skills 管理助手 + Prompt Helper
+# Cove-prompt-helper
 
-一款遵循 **Apple 第一性原理（macOS Spotlight 减法 + 原生通透磨砂）** 打造的纯原生 Swift macOS 轻量悬浮桌宠与 Prompt 优化工具（零 Electron 依赖，单二进制 ~1MB），内置 **动态蓝金奶龙桌宠**，专为高频 Vibe Coding、AI 视频创作与多 Agent 协作设计。
-
-## 核心特性
-
-1. **跨 Harness 统一扫描与去重（100% 只读不改软链）**
-   - 自动扫描 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/config/plugins/*/skills`、`~/.cursor/skills` 及自定义工作区技能目录；
-   - 按真实路径去重并智能归类（`全部` · `常用` · `视频` · `动效` · `声音` · `工程`），支持中英文即时模糊搜索、置顶收藏、多选组合复制与 `/skill` · `$skill` · `中文` · `纯名` 一键切换格式。
-2. **口语 → 高精 Prompt 优化工坊 v2.0（Prompt Helper）**
-   - 点击顶栏 `✨` 切入优化工坊，直接粘贴、拖拽文本投喂奶龙或语音听写普通话想法（支持 `⌘↩` 一键复制与顶部 `🕘` 最近 10 条历史回溯）；
-   - **双输出形态一键切换（`Agent指令` ｜ `模型直出`）**：既可编译为发给 Claude Code / Codex / Antigravity 的五维执行契约（自动识别 `新建创作` / `局部微创` / `根因排错` / `只读拆解` 四类任务极性，支持点击开关命中的 `/skill` 胶囊），也可一键切换为直喂生图/生视频 API 的 **`Seedream 5.0 Pro`（2K 16:9 首帧蓄势 + 4:1 负补光）+ `HappyWan`（I2V 增量动作因果链 + 防磨皮锁纹理）** 双联模型稿；
-   - **0 延迟本地编译 + Skill 驱动 LLM 精修**：静默纠偏语音同音词（如 `seed dream` → `Seedream 5.0 Pro`、`happy wan` → `HappyWan`），覆盖 9 大赛道（`自动` · `日常` · `代码` · `调研` · `写作` · `发布` · `AIGC` · `剪辑` · `出图`）与五大高频修饰芯片（`只改局部` · `12x看板` · `先看首帧` · `去AI味` · `全英文`），芯片约束 100% 透传至后台 LLM 精修；
-   - **完全可定制**：通过本机 `~/.config/skill-prompt-helper/prompt-profile.json` 扩展你的个人语音词典与工作流铁律。
-3. **内置 GitHub 联网搜 Skills & 一键安全同步**
-   - 点击 `🌐` 按 Star 实时检索 GitHub 上的 `SKILL.md` / Agent Skill 仓库，一键 **`拉取`** 浅克隆至 `~/.agents/skills/_github/` 并自动软链生效；
-   - 点击 `↻` 对本地配置的技能 Git 仓库执行 `--ff-only` 安全快进拉取（自动保护未提交改动，绝不覆盖或自动 stash）。
-4. **120Hz 原生丝滑表格 + 多状态高互动蓝金奶龙桌宠**
-   - 基于 Carbon `RegisterEventHotKey` 全局热键（默认 `⌥Space`）与纯 `CALayer` 硬件加速渲染（桌面待机 CPU `< 0.2%`），面板与桌宠双向 1:1 磁吸跟随；
-   - 内置多轨透明通道动态奶龙（日常挥手 / 悬停回眸搓臀眨眼 / 戳它偷挠被抓包耍帅 / 复制成功墨镜比枪庆祝），支持**头/肚/臀三分区物理触感、双指触控板滚轮“撸龙”、5 连戳暴走、推到屏幕边缘歪头“扒窗偷看”、惯性抛掷软胶回弹、拖拽文本投喂及外部复制口语自动弹出 `✦ 点我转高精 Prompt` 灵光接活气泡**。
+一款专为 macOS 打造的原生轻量悬浮助手：帮你把散落在不同 AI 工具里的技能统一收拢管理，并把随口说出的大白话，即时转化为清晰、克制、AI 一遍就能听懂的高质量 Prompt。
 
 ---
 
-## 快速编译与安装（macOS 14+）
+## 为什么做 Cove-prompt-helper
 
-```bash
-git clone https://github.com/0xBennie/skill-manager-prompt-helper.git
-cd skill-manager-prompt-helper
-chmod +x build.sh
-./build.sh
-open ~/Applications/SkillFloat.app
-```
+在高频使用多种 AI 编程与创作工具的日常里，往往会遇到三个反复消耗精力的麻烦：
+
+- **技能散落难找**：不同 AI 客户端各自维护技能目录，想复用某个工作流时总要翻文件夹或靠记忆盲打名称。
+- **口语表达易跑偏**：语音转写或随手打出的大白话往往缺少边界与验收标准，直接发给 AI 容易出现“听偏意图、过度发挥、乱改无关内容”或“充满廉价模板味”的问题。
+- **反复润色越改越长**：把一段已经整理好的提示词再拿去微调时，普通改写工具容易不断叠词套壳，越改越冗长。
+
+Cove-prompt-helper 以 macOS 原生极简磨砂体验常驻桌面一角，让找技能、理思路、出成品指令都在几秒内完成。
 
 ---
 
-## DIY 指南：如何定制你自己的桌宠与插件样式
+## 核心体验
 
-### 1. 三步把任意角色 / 5 秒短视频做成你的专属动态桌宠（无需改代码）
+### 1. 跨工具统一技能检索与同步
+- **自动汇聚与去重**：只读扫描本机主流 AI 助手与工作区中的技能文档，按用途清晰分组（视频、动效、声音、工程等），支持中英文即时模糊搜索、悬停速览详情、置顶常用技能以及多选组合一键复制。
+- **多格式一键切换**：支持在常见触发前缀与自然语言指令格式之间随时切换，适配不同 AI 客户端的输入习惯。
+- **联网发现与安全同步**：内置 GitHub 公开技能仓库检索，可直接按热度浏览并拉取新技能；本地关联仓库支持一键安全快进更新，自动保护未提交的本地修改。
 
-App 启动时会**优先加载 `~/.config/skill-prompt-helper/mascot/`** 中的自定义素材，覆盖默认内置的奶龙：
+### 2. 口语 → 高精 Prompt 优化工坊
+- **听懂大白话，拒绝占位符**：直接粘贴或语音输入粗糙想法，先由本地引擎零延迟纠偏口语错词并搭建结构化初稿，再按需结合个人偏好与本机对应技能完成深度精修，绝不输出需要二次填空的半成品模板。
+- **自动识别四类任务意图**：智能区分「新建创作」「局部微调」「根因排错」与「只读调研」，做局部修改时自动锁死不动其余正常部分，新建复杂视觉或产品任务时自动补齐前期确认闸门，避免 AI 闷头返工。
+- **双模式一键切换**：既可生成发给 AI 助手统筹执行的完整中文契约指令，也可一键切换为直出给图像与视频生成模型（默认适配 Seedream 首帧 + HappyWan 视频双阶段工作流）的高纯度分镜提示词。
+- **防膨胀幂等保护与历史回溯**：将已经润色过的成品重新贴回微调时，系统会自动剥离旧外壳并合并新增修改点，确保越改越精炼而非越滚越长；支持随时回溯最近复制过的历史记录，也支持按快捷开关即时叠加常用偏好（如只改局部、去 AI 味、全英文输出等）。
 
-1. **准备一段 3–5 秒纯白/纯色底的角色动画视频**（可以用任意图生视频模型或 Blender 渲染一段固定机位、首尾回归同姿态的循环视频 `my_pet.mp4`）。
-2. **用仓库自带的 Apple Neural Engine 原生抠图工具一键生成透明序列帧**：
-   ```bash
-   mkdir -p /tmp/pet_raw ~/.config/skill-prompt-helper/mascot/loop
-   # 1) 抽帧并居中裁切为正方形（按需调整 crop 参数）
-   ffmpeg -i my_pet.mp4 -vf "fps=20,crop=ih:ih:(iw-ih)/2:0" /tmp/pet_raw/f_%03d.png
-   # 2) 用 macOS 原生 Vision 框架逐帧精抠透明底（360x360 Retina PNG）
-   swiftc -O -framework AppKit -framework Vision -framework CoreImage scripts/matte_video_to_frames.swift -o /tmp/matte_frames
-   /tmp/matte_frames /tmp/pet_raw ~/.config/skill-prompt-helper/mascot/loop
-   ```
-3. **可选：放入静态表情图**（`pose_idle.png`、`pose_laugh.png` 复制庆祝图、`menubar_color.png` 菜单栏小图标）到 `~/.config/skill-prompt-helper/mascot/`，重启 `SkillFloat.app` 即刻生效！
+### 3. 原生轻量与会互动的桌面悬浮伙伴
+- **Apple 原生通透质感**：纯原生 macOS 界面与硬件加速渲染，响应顺滑，日常桌面待机几乎不占资源；支持自定义全局快捷键随时呼出，面板与桌宠双向磁吸跟随。
+- **自然有趣的桌面陪伴**：内置动态透明桌宠形象，支持拖拽惯性摆动、轻拍不同部位的差异反馈、双指触控板滚轮互动、推到屏幕边缘“扒窗偷看”、直接拖入文字投喂优化，以及在外部复制口语想法时由桌宠主动弹出快捷接活提示（可在右键菜单随时开关）。
 
-> 只需要静态角色？直接放一张透明底 `pose_idle.png` 到 `~/.config/skill-prompt-helper/mascot/` 即可，内置的 Disney 软体物理引擎会自动驱动呼吸、悬停、拖拽与落地回弹。
+---
 
-### 2. 自定义你的个人 Prompt 规则库与 GitHub 同步仓库
+## 个性化定制
 
-```bash
-mkdir -p ~/.config/skill-prompt-helper
-cp config.example.json ~/.config/skill-prompt-helper/config.json
-cp prompt-profile.example.json ~/.config/skill-prompt-helper/prompt-profile.json
-```
+无需改动程序源码，通过本地配置目录即可按个人习惯自由扩展：
 
-- 编辑 `config.json`：添加你想一键 `↻` 同步的本地技能 Git 仓库（`sync_repos`）、额外工作区目录（`extra_skill_roots`）及可选 `OPENAI_API_KEY` 文件路径；
-- 编辑 `prompt-profile.json`：自定义你的语音错词纠偏词典（`voice_corrections`）、口语抽象词展开规则（`oral_expansions`）以及 7 大场景的专属约束模板（`scene_templates`）。
+- **替换专属桌宠**：放入任意透明底静图或短动画素材，即可把默认形象换成你喜欢的角色，同时自动继承全套物理互动与悬停反馈。
+- **维护个人口语词典与规则**：可自定义常用的语音同音纠偏词条、抽象审美词（如“不要太 AI”“硅谷风”“丝滑”）的具象翻译，以及你偏好的精修模型与同步仓库列表。
+- **调节外观与快捷键**：在面板或右键菜单中即可自由切换悬浮尺寸、置顶常驻与全局呼出快捷键。
 
-### 3. 自定义面板配色、尺寸与磨砂质感
+---
 
-在 [Sources/main.swift](Sources/main.swift) 中可一键微调所有视觉 Token，改完运行 `./build.sh`（约 3 秒）即热更新：
-- **面板宽高**：修改 `SkillPickerView.panelWidth`（默认 `360`）与 `panelHeight`（默认 `416`）；
-- **主色与磨砂透明度**：修改 `enum AppleUI` 中的 `accentBlue`、`accentGold` 与 `glassTint`；
-- **桌宠默认尺寸**：修改 `enum PetScalePreset` 中的 `spriteHeight`（默认 `88 / 108 / 136pt`）。
+## 系统要求与隐私说明
 
-## License
+- **运行环境**：macOS 14 及以上版本。
+- **隐私优先**：所有本地技能索引、配置偏好与历史记录均仅保存在你的电脑本地，绝不上传个人路径或私密文件；仅在你主动使用 AI 深度精修或联网搜索 GitHub 仓库时，才会通过你自行配置的密钥或公开接口发起请求。
 
-MIT
+---
+
+## 开源许可
+
+本项目采用 MIT License 开源发布。
